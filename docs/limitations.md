@@ -52,11 +52,11 @@ The hidden column lists every matching row, so a `count(*)` over a very large ta
 ## Protection
 
 * It only protects **named** transactions (`capture.WithName`), and only the names that took part in an anomaly IsoWatch saw. Other code that could race is not protected.
-* It only works when checking inside the app (`CheckerSink`). The collector cannot change how your app runs.
+* It works when checking inside the app (`CheckerSink`), or from the collector through a shared table that the apps read (`protection` in the collector config and `Config.ProtectionStore` in the app, see [Protection from the collector](collector.md#protection-from-the-collector)). The proxy does not protect.
 * Only `Do` and `DoSQL` retry. If you use `Begin` (or `db.BeginTx` with `database/sql`) with a protected name, the transaction runs at SERIALIZABLE but you must handle error 40001 yourself.
 * Retried transactions run your function again. Do not send emails, charge cards or call other services inside it before the commit.
 * On very hot rows, protection means waiting and retries. In the tests (16 workers on one row) it was about 1 to 2 retries per transaction.
-* Protection lives in memory. After a restart, call `mon.Protect(...)` again (for example from a config file) for names you know need it.
+* Without a `ProtectionStore`, protection lives in memory: a restart forgets it, and each replica only protects what its own checker saw. With a store, every replica reads the same list and it survives restarts (see [Running in production](production.md#2-share-protection-across-replicas)).
 
 ## Things to know
 
