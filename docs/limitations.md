@@ -9,9 +9,9 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 ## Requirements
 
 * **PostgreSQL 18 or newer.** IsoWatch needs `RETURNING old.xmin`, which arrived in PostgreSQL 18. `capture.New` returns an error on older servers.
-* **Go with pgx v5, or any language through the [proxy](proxy.md).** Other Go drivers (database/sql) are not supported by the library yet.
+* **Go with pgx v5 or `database/sql` (pgx's stdlib driver, lib/pq, and libraries on top such as GORM and sqlx), or any language through the [proxy](proxy.md).** With `database/sql`, sending `BEGIN`, `COMMIT` or `ROLLBACK` as SQL text stops tracking on that connection (see [Adding IsoWatch](adopting.md#or-wrap-a-databasesql-connector-gorm-sqlx-libpq)).
 * **Watched tables must be plain tables with a primary key.** Views and partitioned tables are refused at startup. With `WatchAll` they are skipped instead, and listed in `mon.SkippedTables()`.
-* **SQL must go through IsoWatch:** `mon.Wrap(pool)`, `mon.Do` or `mon.Begin`, or the proxy. Statements sent on the plain pool, or straight to the database, are not seen, and not counted in the coverage report.
+* **SQL must go through IsoWatch:** `mon.Wrap(pool)`, `mon.Do`, `mon.Begin`, `mon.WrapConnector`, or the proxy. Statements sent on the plain pool, or straight to the database, are not seen, and not counted in the coverage report.
 
 ## Statements that are run unchanged (not tracked)
 
@@ -53,7 +53,7 @@ The hidden column lists every matching row, so a `count(*)` over a very large ta
 
 * It only protects **named** transactions (`capture.WithName`), and only the names that took part in an anomaly IsoWatch saw. Other code that could race is not protected.
 * It only works when checking inside the app (`CheckerSink`). The collector cannot change how your app runs.
-* Only `Do` retries. If you use `Begin` with a protected name, the transaction runs at SERIALIZABLE but you must handle error 40001 yourself.
+* Only `Do` and `DoSQL` retry. If you use `Begin` (or `db.BeginTx` with `database/sql`) with a protected name, the transaction runs at SERIALIZABLE but you must handle error 40001 yourself.
 * Retried transactions run your function again. Do not send emails, charge cards or call other services inside it before the commit.
 * On very hot rows, protection means waiting and retries. In the tests (16 workers on one row) it was about 1 to 2 retries per transaction.
 * Protection lives in memory. After a restart, call `mon.Protect(...)` again (for example from a config file) for names you know need it.

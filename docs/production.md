@@ -121,7 +121,7 @@ Only **named** transactions can be protected. Give each kind of transaction a na
 
 ## Checklist
 
-- PostgreSQL 18 or newer, pgx v5.
+- PostgreSQL 18 or newer, pgx v5 or `database/sql`.
 - Transactions started with `mon.Do` or `mon.Begin`, each kind named with `capture.WithName`.
 - `capture.NewOTLPSink` (not `NewOTelSink`) if you sample traces. Call `Shutdown` when the app stops.
 - A collector with the IsoWatch processor that every replica sends to. See [the collector](../README.md#the-collector).

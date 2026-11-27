@@ -24,6 +24,12 @@ collector image are released together with the same version. See
   `QueryRow`, `Begin`, `BeginTx`, `SendBatch` and `CopyFrom`, so an existing app
   changes one line. Statements outside a transaction are recorded as
   one-statement transactions. `WithNameContext` names everything a request runs.
+- `capture`: `database/sql` support. `Monitor.WrapConnector` and
+  `Monitor.WrapDriver` track apps that use `database/sql` (pgx's stdlib
+  driver, lib/pq) and libraries on top of it such as GORM and sqlx:
+  transactions, one-statement transactions and prepared statements.
+  `SQLQuerier` sets up a Monitor through a `*sql.DB`, and `DoSQL` retries
+  protected transactions.
 - `capture`: `Config.WatchAll` watches every table with a primary key, and
   `ExcludeTables` leaves some out.
 - `capture`: the coverage report (`Coverage`, `CoverageReport`, `Handler`,

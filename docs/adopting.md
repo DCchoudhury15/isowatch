@@ -1,6 +1,6 @@
 # Adding IsoWatch to an existing app
 
-This page takes an app that already uses a `pgxpool.Pool` and adds IsoWatch with as few code changes as possible. Then it shows how to check what IsoWatch can and cannot see in your SQL.
+This page takes an app that already uses a `pgxpool.Pool` (or `database/sql`, see below) and adds IsoWatch with as few code changes as possible. Then it shows how to check what IsoWatch can and cannot see in your SQL.
 
 ## 1. Pick the tables
 
@@ -50,6 +50,50 @@ db.Exec(ctx, "UPDATE accounts SET balance = $1 WHERE id = $2", balance+amount, i
 Each statement on its own is fine, so checking one transaction at a time finds nothing. Check **whole requests** instead: `checker.Options{GroupBy: checker.ByTrace}` in the app, or `group_by: trace` in the collector. Then two requests that do this at the same time are a lost update, and `LostWrites` counts exactly the lost changes. Each request needs its own trace id, which normal HTTP tracing middleware gives you.
 
 `Begin`, `BeginTx` and `Do` on `db` return a tracked `*capture.Tx`, the same as `mon.Begin` and `mon.Do`.
+
+### Or wrap a database/sql connector (GORM, sqlx, lib/pq)
+
+If the app uses `database/sql`, or a library built on it, wrap the driver's connector instead. It works with pgx's `stdlib` driver and with `lib/pq`:
+
+```go
+cfg, _ := pgx.ParseConfig(dsn)
+connector := stdlib.GetConnector(*cfg) // or: connector, _ := pq.NewConnector(dsn)
+
+raw := sql.OpenDB(connector) // only for setup
+mon, err := capture.New(ctx, capture.SQLQuerier(raw), capture.Config{
+    Tables: []string{"accounts"},
+    Sink:   sink,
+})
+
+db := sql.OpenDB(mon.WrapConnector(connector))
+```
+
+Then hand `db` to your library as usual:
+
+```go
+gdb, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{})
+xdb := sqlx.NewDb(db, "postgres")
+```
+
+Code that opens the database by driver name can register the wrapped driver instead: `sql.Register("postgres-isowatch", mon.WrapDriver(&stdlib.Driver{}))`.
+
+What is tracked is the same as with `Wrap`: statements in a transaction from `db.BeginTx`, and statements run on their own as one-statement transactions. Prepared statements (`db.Prepare`, `tx.Stmt`) are tracked too. The name comes from `capture.WithNameContext` and the trace from the context you pass to `BeginTx`, `ExecContext` or `QueryContext`, so use the `...Context` methods (GORM: `gdb.WithContext(ctx)`).
+
+Tested with real PostgreSQL 18 and 16 concurrent workers doing read-then-write deposits: GORM on pgx's driver and sqlx on lib/pq each lost about 440 of 480 deposits, and IsoWatch counted exactly the same number every time.
+
+A protected name starts at SERIALIZABLE in `db.BeginTx`. To also retry it when PostgreSQL rejects it, run the transaction with `mon.DoSQL`:
+
+```go
+err := mon.DoSQL(capture.WithNameContext(ctx, "deposit"), db, nil, func(tx *sql.Tx) error {
+    // read and write as usual
+    return nil
+})
+```
+
+Two things differ from pgx:
+
+- Sending `BEGIN`, `COMMIT` or `ROLLBACK` as SQL text (for example on a `db.Conn`) still works, but IsoWatch stops tracking that connection, because it can no longer tell which statements belong together. Use `db.BeginTx`. The coverage report counts those statements with the reason "transaction control sent as SQL on this connection".
+- `protection.NewPostgres` takes a pgx pool. An app that shares protection through a table (see [Running in production](production.md)) opens a small `pgxpool.Pool` just for that.
 
 ## 3. Name what runs
 

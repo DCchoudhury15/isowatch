@@ -10,7 +10,7 @@ Releases are on the [releases page](https://github.com/DCchoudhury15/isowatch/re
 ## What you need
 
 - PostgreSQL 18 or newer. IsoWatch reads the old row version of each write with `RETURNING old.xmin`, which older versions do not have.
-- An app in Go that uses [pgx v5](https://github.com/jackc/pgx).
+- An app in Go that uses [pgx v5](https://github.com/jackc/pgx), or `database/sql` with pgx's stdlib driver or lib/pq (so also GORM and sqlx).
 - Go 1.26 or newer.
 - **cgo and a C compiler** (for example `gcc`) to build your app. IsoWatch parses SQL with the real PostgreSQL parser ([pg_query_go](https://github.com/pganalyze/pg_query_go)), which is C code. A build with `CGO_ENABLED=0` fails with `undefined: pg_query.Parse`. The first build compiles the parser and takes about a minute; later builds are cached.
 

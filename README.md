@@ -119,7 +119,7 @@ The database lost 183 deposits, and IsoWatch counted exactly 183. The fixed code
 go get github.com/DCchoudhury15/isowatch@latest
 ```
 
-You need PostgreSQL 18+, pgx v5, and cgo with a C compiler (IsoWatch parses SQL with the real PostgreSQL parser). See [Installing](docs/install.md).
+You need PostgreSQL 18+, pgx v5 or `database/sql` (GORM, sqlx, lib/pq), and cgo with a C compiler (IsoWatch parses SQL with the real PostgreSQL parser). See [Installing](docs/install.md).
 
 ```go
 import "github.com/DCchoudhury15/isowatch/capture"
@@ -158,6 +158,13 @@ Or wrap the pool once, and keep your code as it is:
 db := mon.Wrap(pool) // same Exec, Query, QueryRow as the pool
 db.QueryRow(ctx, "SELECT balance FROM accounts WHERE id = $1", id).Scan(&balance)
 db.Exec(ctx, "UPDATE accounts SET balance = $1 WHERE id = $2", balance+amount, id)
+```
+
+Using `database/sql`, GORM or sqlx? Wrap the driver's connector instead:
+
+```go
+db := sql.OpenDB(mon.WrapConnector(stdlib.GetConnector(*cfg))) // or pq.NewConnector(dsn)
+gdb, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{})
 ```
 
 Statements outside a transaction are tracked too, so this read-then-write race is found when you check by request (`checker.ByTrace` or `group_by: trace`). `capture.Config{WatchAll: true}` watches every table with a primary key, and `mon.CoverageReport()` shows which of your statements IsoWatch could not check. See [Adding IsoWatch to an existing app](docs/adopting.md).
@@ -257,7 +264,7 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 
 IsoWatch is careful: when it is not sure it can rewrite a query safely, it runs the query unchanged and simply does not track it. That can cause a missed anomaly, but never a false alarm and never a broken query.
 
-Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked. It does not yet track aggregates over joins, `GROUP BY`, `DISTINCT`, `UNION`, `WITH` queries, subqueries, `MERGE`, batches or `COPY`. It needs PostgreSQL 18 or newer and the pgx v5 driver. `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
+Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked. It does not yet track aggregates over joins, `GROUP BY`, `DISTINCT`, `UNION`, `WITH` queries, subqueries, `MERGE`, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
 
 ## Is this new?
 

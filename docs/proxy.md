@@ -74,7 +74,7 @@ How to turn the comments on:
 | Django | The [sqlcommenter middleware for Django](https://google.github.io/sqlcommenter/python/django/), or the OpenTelemetry instrumentation for Django or psycopg with its SQL commenter option turned on. |
 | Spring / Hibernate | The [sqlcommenter for Java](https://google.github.io/sqlcommenter/java/). |
 | Node | [`@opentelemetry/instrumentation-pg`](https://www.npmjs.com/package/@opentelemetry/instrumentation-pg) with `addSqlCommenterCommentToQueries: true`, or the sqlcommenter packages for Knex and Sequelize. |
-| Go | Use the Go library instead of the proxy, or any sqlcommenter for database/sql. |
+| Go | Use the Go library instead of the proxy: it supports pgx and `database/sql` (GORM, sqlx). |
 
 Without comments, everything still works. Transactions just have no name and no trace.
 
