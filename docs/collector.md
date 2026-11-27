@@ -30,6 +30,50 @@ service:
 
 The checker keeps recent transactions in memory for `window`. Memory grows with your transaction rate times the window: watch `isowatch_window_transactions` (see [Alerts](alerts.md)). A restart forgets the window, so an anomaly that spans the restart is missed.
 
+### If your apps already send to a collector
+
+You do not have to point the apps at a new address. Add a second pipeline to the collector you already run, which sends only the `isowatch.txn` spans on to the IsoWatch collector. This works with the components in collector-contrib v0.162:
+
+```yaml
+processors:
+  # Keep only the isowatch.txn spans (the filter drops what matches).
+  filter/isowatch-only:
+    error_mode: ignore
+    traces:
+      span:
+        - 'name != "isowatch.txn"'
+  # Your normal pipeline does not need them: IsoWatch sends its anomaly
+  # spans to your backend itself.
+  filter/no-isowatch:
+    error_mode: ignore
+    traces:
+      span:
+        - 'name == "isowatch.txn"'
+
+exporters:
+  otlp/isowatch:
+    endpoint: isowatch-collector:4317
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:          # your pipeline as it is, plus filter/no-isowatch first
+      receivers: [otlp]
+      processors: [filter/no-isowatch, probabilistic_sampler, batch]
+      exporters: [otlp/backend]
+    traces/isowatch:
+      receivers: [otlp]
+      processors: [filter/isowatch-only, batch]
+      exporters: [otlp/isowatch]
+```
+
+Each pipeline gets its own copy of the spans from the receiver, so the sampling in your normal pipeline does not drop any `isowatch.txn` span on the way to IsoWatch. Tested with the bank demo (`serve -mode otlp` sending to collector-contrib 0.162.0 with a 10% `probabilistic_sampler`, 200 concurrent buggy deposits): all 202 `isowatch.txn` spans reached the IsoWatch collector, it counted 183 lost writes when the database had really lost 183 deposits, and the normal pipeline got no `isowatch.txn` spans.
+
+This only covers sampling in the collector. If the app itself samples (a head sampler in its SDK), the spans are dropped before they leave the app: use `capture.NewOTLPSink` there (see [Running in production](production.md)).
+
+Any collectors that forward to IsoWatch must all send to the same one instance.
+
 ## Options
 
 | Option | Default | What it does |
