@@ -54,6 +54,15 @@ To use another exporter (for example OTLP over gRPC), build it yourself and pass
 
 **Cost:** one span per committed transaction on a watched table. Watch only the tables where races matter.
 
+The biggest part of the span is the `isowatch.history` attribute: one entry per row read or written, plus the SQL text of each statement. Measured on PostgreSQL 18.6 with a table `accounts (id bigint, owner text, balance bigint)`:
+
+| Transaction | Rows read / written | `isowatch.history` | With `Gzip: true` |
+|---|---|---|---|
+| read one balance, then update it | 1 / 1 | 282 bytes | 185 bytes |
+| `SELECT ... WHERE id <= 100` | 100 / 0 | 6,787 bytes | 1,227 bytes |
+
+The size grows with the number of rows and with the length of the keys and of the SQL. Gzip only shrinks what goes over the network: the collector unpacks the span before it checks it. So in your tracing backend the size is the one in the third column. Keep `drop_txn_spans: true` (the default) in the collector: the `isowatch.txn` spans are removed after checking and only the anomaly spans reach your backend. Set it to `false` only for debugging.
+
 ## 2. Share protection across replicas
 
 Protection (see the README) makes a transaction name run at SERIALIZABLE once IsoWatch has seen it race. By default the list of protected names lives in the memory of one process. So with many replicas:
