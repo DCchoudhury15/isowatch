@@ -253,6 +253,7 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 | Check | Result |
 |---|---|
 | Lost writes counted vs. actually lost (16 workers, 640 increments, 5 runs) | **Exact match every run** (582, 582, 594, 596, 592) |
+| The same through `database/sql` (5 runs) | **Exact match every run** (600, 600, 602, 589, 588) |
 | False alarms with `SELECT ... FOR UPDATE` | **0** |
 | False alarms at SERIALIZABLE (random transfers, every run) | **0** |
 | Write skew caught at READ COMMITTED and REPEATABLE READ | **Yes** |
@@ -280,7 +281,7 @@ Checking for isolation anomalies is a well studied research area. IsoWatch does 
 |---|---|
 | `history/` | The record of one transaction: rows read, rows written, versions |
 | `checker/` | Builds the dependency graph and finds anomalies (no outside dependencies) |
-| `capture/` | The pgx wrapper your app uses |
+| `capture/` | The pgx and `database/sql` wrappers your app uses |
 | `capture/rewrite/` | Adds the hidden version columns to SQL |
 | `protection/` | The list of protected names, shared by every replica through PostgreSQL |
 | `isowatchtest/` | Fail `go test` when a race really happens |
@@ -292,6 +293,7 @@ Checking for isolation anomalies is a well studied research area. IsoWatch does 
 | `.github/workflows/` | Tests on every push, with a real PostgreSQL 18, and the release on version tags |
 | `scripts/` | The check run before a release (see [RELEASING.md](RELEASING.md)) |
 | `docs/` | How it works, limitations, results, research |
+| `site/` | The project web page |
 
 ## Running the tests
 

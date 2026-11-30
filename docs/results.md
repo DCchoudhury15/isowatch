@@ -23,6 +23,16 @@ Test: `TestLostWritesMatchTheMoney` in `capture/integration_test.go`.
 
 The same test with `SELECT ... FOR UPDATE` (the fix): 640 increments, final value 640, **0 lost, 0 counted, 0 alerts**, every run.
 
+The same race through `database/sql` (`TestSQLTxLostUpdateCountsExactly` in `capture/sqldriver_test.go`): 16 workers, 40 deposits each, with `db.BeginTx` on a connector wrapped by `mon.WrapConnector`.
+
+| Run | Deposits | Final value | Lost in database | Lost counted by IsoWatch |
+|---|---|---|---|---|
+| 1 | 640 | 40 | 600 | **600** |
+| 2 | 640 | 40 | 600 | **600** |
+| 3 | 640 | 38 | 602 | **602** |
+| 4 | 640 | 51 | 589 | **589** |
+| 5 | 640 | 52 | 588 | **588** |
+
 ## 2. Does it raise false alarms?
 
 | Test | What it does | Alerts |
