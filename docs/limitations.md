@@ -10,6 +10,7 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 * **PostgreSQL 18 or newer.** IsoWatch needs `RETURNING old.xmin`, which arrived in PostgreSQL 18. `capture.New` returns an error on older servers.
 * **Go with pgx v5 or `database/sql` (pgx's stdlib driver, lib/pq, and libraries on top such as GORM and sqlx), or any language through the [proxy](proxy.md).** With `database/sql`, sending `BEGIN`, `COMMIT` or `ROLLBACK` as SQL text stops tracking on that connection (see [Adding IsoWatch](adopting.md#or-wrap-a-databasesql-connector-gorm-sqlx-libpq)).
+* **Two clusters that are physical copies of each other** (a disk snapshot, `pg_basebackup`, a promoted replica) have the same system identifier and the same xmin on old rows. If both send to one collector, set `Config.Source` (or the proxy's `-source`) to a different name on each. See [Running in production](production.md#3-several-databases).
 * **Watched tables must be plain tables with a primary key.** Views and partitioned tables are refused at startup. With `WatchAll` they are skipped instead, and listed in `mon.SkippedTables()`.
 * **SQL must go through IsoWatch:** `mon.Wrap(pool)`, `mon.Do`, `mon.Begin`, `mon.WrapConnector`, or the proxy. Statements sent on the plain pool, or straight to the database, are not seen, and not counted in the coverage report.
 
@@ -33,7 +34,9 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 * **Phantoms.** "Count the doctors on call" is tracked (see "Aggregates" below), and so is selecting the rows themselves. Both record the rows that matched your `WHERE` at that moment. A row **inserted** by someone else that would have matched (a phantom) is not seen.
 * **Anomalies across separate transactions** of one request are only found with `group_by: trace` in the collector, or `checker.ByTrace` in your app. By default each database transaction is checked on its own.
-* **Very long transactions.** Transactions are forgotten after the window (2 minutes by default). A cycle with a transaction older than that is missed. Set the window longer than your longest transaction.
+* **Very long transactions.** Transactions are forgotten after the window (2 minutes by default). A cycle with a transaction older than that is missed. Set the window longer than your longest transaction. With `group_by: trace`, a request that runs longer than the window (a worker that keeps one trace open) keeps only its transactions from the last window.
+* **Transactions that read very many rows.** A transaction records at most `Config.MaxReads` rows as read (10,000 by default). A race on a row past that limit is missed. `mon.Stats().ReadsCut` counts these transactions; set `MaxReads: -1` for no limit.
+* **Transactions linked to very many others.** When a transaction arrives, IsoWatch looks for cycles through it. Cycles of two transactions (most lost updates and write skews) are always found. Longer cycles get a search budget of 16 times `MaxVisit` steps per transaction, so for a transaction linked to thousands of others (for example a long report that commits after others changed what it read) some longer cycles can be missed.
 * **The first occurrence.** IsoWatch has to see an anomaly before it can report it or protect against it, so the first one always happens. Run it in staging and load tests too, so most problems are found before production.
 
 ## Aggregates

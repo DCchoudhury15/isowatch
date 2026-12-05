@@ -30,6 +30,12 @@ service:
 
 The checker keeps recent transactions in memory for `window`. Memory grows with your transaction rate times the window: watch `isowatch_window_transactions` (see [Alerts](alerts.md)). A restart forgets the window, so an anomaly that spans the restart is missed.
 
+### How far one collector goes
+
+One checker adds transactions one at a time, so checking uses about one CPU core: about 300,000 transactions per second in the benchmarks (see [Results](results.md#6-speed)). Its timer work (forgetting old transactions, counting lost writes) only looks at what changed, so it stays a few milliseconds even with hundreds of thousands of transactions in the window. Memory is the limit to plan for: at 10,000 transactions per second and the default 2 minute window, the checker holds 1.2 million transactions.
+
+When one collector is not enough, split the traffic by database cluster. With `group_by: transaction`, every transaction runs on one cluster and row versions never match across clusters, so an anomaly never spans two clusters: one IsoWatch collector per cluster finds everything. With `group_by: trace`, one request may use two clusters, so a split can miss anomalies that cross them.
+
 ### If your apps already send to a collector
 
 You do not have to point the apps at a new address. Add a second pipeline to the collector you already run, which sends only the `isowatch.txn` spans on to the IsoWatch collector. This works with the components in collector-contrib v0.162:

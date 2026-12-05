@@ -47,6 +47,7 @@ Then point your app at the proxy, for example `postgres://app@proxy-host:6432/ap
 | `-otlp-insecure` | `ISOWATCH_OTLP_INSECURE` | Plain HTTP to the collector. |
 | `-group-by` | `ISOWATCH_GROUP_BY` | For `-sink log`: `transaction` (default) or `trace`. |
 | `-keys` | `ISOWATCH_KEYS` | `hash` (default) stores a hash of primary keys, `raw` the values. |
+| `-source` | `ISOWATCH_SOURCE` | Name of this PostgreSQL cluster. Default: its system identifier. Set it when two clusters are physical copies of each other and send to one collector. |
 | `-http` | `ISOWATCH_HTTP` | Serves `/stats` and `/coverage` (see below). Off when empty. |
 
 With `-sink log`, one proxy checks the transactions of every app that connects to it. If you run several proxies, or also use the Go library somewhere, use `-sink otlp` and one collector, so one checker sees everything.

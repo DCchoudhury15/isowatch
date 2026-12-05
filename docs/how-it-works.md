@@ -108,9 +108,13 @@ For each row, IsoWatch starts at the newest version and follows "this write was 
 
 For a counter where every request does `n = n + 1`, this number equals exactly how many increments went missing. The integration tests check that it matches the database every time.
 
+The count is kept per row. Each new transaction marks the rows it wrote, and only those rows are counted again, so asking for the count often stays cheap however many transactions are in the window. (An update that changes a primary key joins two rows, and they are counted together.)
+
 ## 9. Memory
 
 A cycle can only form between transactions that overlap in time. So IsoWatch forgets transactions after a window (2 minutes by default). Set the window longer than your longest transaction.
+
+Transactions wait to be forgotten in a queue ordered by commit time, so forgetting only looks at the ones that left the window. A row version is named by the cluster (its system identifier), the table, the key and the xmin, so transactions from several clusters can share one checker without mixing up their rows.
 
 ## 10. Where the checking runs
 

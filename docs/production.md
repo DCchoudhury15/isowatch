@@ -42,13 +42,15 @@ Your app's own tracing does not change. The IsoWatch span still has your request
 | `Timeout` | 10s | per export request |
 | `MaxQueueSize` | 8192 | spans waiting to be sent |
 | `BatchTimeout` | 1s | longest a span waits before it is sent |
+| `MaxBatchBytes` | 4 MiB | a new batch starts before one grows past this, so one big transaction cannot make the collector refuse the spans sent with it |
+| `Logger` | none | hears when spans start and stop being dropped or failing to send |
 | `Resource` | `resource.Default()` | reads `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` |
 
 What it does on purpose:
 
 - **It ignores `OTEL_TRACES_SAMPLER`.** A dropped span hides anomalies.
 - **It ignores the attribute length limits** (`OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and friends). A cut history cannot be read by the collector.
-- **It drops spans when the queue is full** (collector slow or down) instead of slowing your app. That can only hide an anomaly, never invent one.
+- **It drops spans when the queue is full** (collector slow or down) instead of slowing your app. That can only hide an anomaly, never invent one. `sink.Stats()` counts them (`Dropped`), and also the spans the collector refused or never got (`Failed`). Every span ends up `Sent`, `Dropped` or `Failed`. Set `Logger` to hear when dropping or failing starts and stops.
 
 To use another exporter (for example OTLP over gRPC), build it yourself and pass it to `capture.NewExporterSink(exporter, capture.ExporterOptions{...})`.
 
@@ -61,7 +63,7 @@ The biggest part of the span is the `isowatch.history` attribute: one entry per 
 | read one balance, then update it | 1 / 1 | 282 bytes | 185 bytes |
 | `SELECT ... WHERE id <= 100` | 100 / 0 | 6,787 bytes | 1,227 bytes |
 
-The size grows with the number of rows and with the length of the keys and of the SQL. Gzip only shrinks what goes over the network: the collector unpacks the span before it checks it. So in your tracing backend the size is the one in the third column. Keep `drop_txn_spans: true` (the default) in the collector: the `isowatch.txn` spans are removed after checking and only the anomaly spans reach your backend. Set it to `false` only for debugging.
+The size grows with the number of rows and with the length of the keys and of the SQL. A transaction records at most `Config.MaxReads` rows as read (10,000 by default, about 700 KB of history), so one report or export cannot make a span of many megabytes. `mon.Stats().ReadsCut` counts the transactions that hit the limit. Gzip only shrinks what goes over the network: the collector unpacks the span before it checks it. So in your tracing backend the size is the one in the third column. Keep `drop_txn_spans: true` (the default) in the collector: the `isowatch.txn` spans are removed after checking and only the anomaly spans reach your backend. Set it to `false` only for debugging.
 
 ## 2. Share protection across replicas
 
@@ -119,6 +121,22 @@ DELETE FROM isowatch_protected WHERE name = 'deposit';  -- back to normal
 
 Only **named** transactions can be protected. Give each kind of transaction a name with `capture.WithName`.
 
+## 3. Several databases
+
+Each transaction carries the name of the PostgreSQL cluster it ran on. By default that is the cluster's system identifier, which every role can read. Row versions from two clusters never match in the checker, even when the table, the key and the xmin are the same, so several clusters can send to one collector.
+
+One case needs your help: **physical copies**. A cluster made from a disk snapshot, `pg_basebackup` or a promoted replica keeps the system identifier and the xmin of every row. If such a copy (for example staging restored from production) sends to the same collector as the original, name each one yourself:
+
+```go
+mon, err := capture.New(ctx, pool, capture.Config{
+    Tables: []string{"accounts"},
+    Sink:   sink,
+    Source: "staging", // the proxy has -source
+})
+```
+
+`mon.Source()` shows the name in use. If the role may not call `pg_control_system()`, it is empty and IsoWatch logs a warning to `Config.Logger`.
+
 ## Checklist
 
 - PostgreSQL 18 or newer, pgx v5 or `database/sql`.
@@ -127,3 +145,5 @@ Only **named** transactions can be protected. Give each kind of transaction a na
 - A collector with the IsoWatch processor that every replica sends to. See [the collector](../README.md#the-collector).
 - `Config.ProtectionStore` if you use protection with more than one replica. Call `mon.Close` when the app stops.
 - `Config.Logger` set, so you hear about a store that cannot be reached.
+- `Config.Source` set if two clusters are physical copies of each other and send to one collector.
+- Watch `sink.Stats()`: `Dropped` or `Failed` above zero means the collector missed transactions.

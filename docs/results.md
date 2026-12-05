@@ -88,7 +88,17 @@ There are more alerts than lost writes because each alert is one cycle, and one 
 | Workload | Time per transaction | About |
 |---|---|---|
 | Every transaction reads and writes the same hot row | 3.0 microseconds | 330,000 per second |
-| Transactions spread over 10,000 rows | 3.3 microseconds | 300,000 per second |
+| Transactions spread over 10,000 rows | 3.8 microseconds | 260,000 per second |
+
+**Harder cases** (same machine, before and after the December 2026 changes to the checker):
+
+| Case | Before | After |
+|---|---|---|
+| Timer work (count lost writes, forget old transactions) with 200,000 transactions in the window, per tick | 303 ms | 4.6 ms |
+| A hot row read by up to 20,000 transactions per version, per transaction | 30 microseconds | 4.7 microseconds |
+| A report that read 5,000 rows and commits after all of them changed | 80 ms | 5.3 ms |
+
+The checker holds one lock while it works, so the time in the first row is time when no new transaction can be added.
 
 **Capture overhead** (`go test -bench . ./capture/`): one transaction that reads one row and updates it, against local Docker PostgreSQL, 3,000 transactions, three runs:
 

@@ -53,11 +53,27 @@ collector image are released together with the same version. See
   writes in a later one.
 - Ignoring accepted races by table or by transaction name (`IgnoreTables`,
   `IgnoreNames`).
+- Every transaction carries its cluster (`history.Txn.Source`, the
+  `isowatch.txn.source` span attribute): the system identifier by default, or
+  `capture.Config.Source` (`-source` in the proxy). Row versions from two
+  clusters never match, so several clusters can send to one collector.
+- `capture.Config.MaxReads` (10,000 by default) caps the rows one transaction
+  records as read; `Stats.ReadsCut` counts the transactions that hit it.
+- `checker`: forgetting old transactions and counting lost writes only look
+  at what changed, not at every transaction in the window. The readers of a
+  hot row are a set, and each new transaction gets one search budget for
+  longer cycles (cycles of two are always found). With `ByTrace`, a request
+  longer than the window keeps only its recent transactions.
+- `capture/rewrite.Cache`: the plan cache keeps the statements an app keeps
+  running, instead of emptying itself when full.
 - Sinks: `NewCheckerSink` checks inside the app, `NewOTelSink` sends
   `isowatch.txn` spans through the app's tracer provider, `MultiSink` does
   both. `NewOTLPSink` and `NewExporterSink` send every transaction to the
   collector whatever the app samples, and drop spans instead of slowing the
-  app when the collector is slow.
+  app when the collector is slow. `ExporterSink.Stats` counts sent, dropped
+  and failed spans, `ExporterOptions.Logger` hears when dropping or failing
+  starts and stops, and `MaxBatchBytes` keeps one large transaction from
+  making the collector refuse a whole batch.
 - Protection: `Monitor.ProtectFrom(anomaly)` and `Monitor.Protect(name)` run the
   named transactions at SERIALIZABLE from then on, and `Do` retries them on
   error 40001.
@@ -100,7 +116,8 @@ collector image are released together with the same version. See
   them. sqlcommenter comments (`traceparent`, `route`, `controller`,
   `action`, `isowatch_name`) link transactions to traces and name them.
   Anomalies go to its log, or every transaction to the collector
-  (`-sink otlp`). `/stats` and `/coverage` show what it saw.
+  (`-sink otlp`). `/stats` and `/coverage` show what it saw; with
+  `-sink otlp`, `/stats` also shows sent, dropped and failed spans.
 - `capture.Recorder` (with `Monitor.Plan` and `Monitor.CountUntracked`)
   records transactions for programs that run the SQL themselves, like the
   proxy.
