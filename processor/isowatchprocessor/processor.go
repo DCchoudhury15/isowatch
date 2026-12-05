@@ -269,39 +269,63 @@ func (p *isowatch) observe(ctx context.Context, a checker.Anomaly) seen {
 
 // decode turns an isowatch.txn span back into a transaction.
 func decode(span ptrace.Span) (*history.Txn, error) {
-	attrs := span.Attributes()
 	t := &history.Txn{
 		Start:   span.StartTimestamp().AsTime(),
 		Commit:  span.EndTimestamp().AsTime(),
 		TraceID: span.TraceID().String(),
 		SpanID:  span.SpanID().String(),
 	}
-	if v, ok := attrs.Get(history.AttrTxnID); ok {
-		t.ID = v.Str()
-	}
-	if t.ID == "" {
-		t.ID = span.SpanID().String()
-	}
-	if v, ok := attrs.Get(history.AttrTxnName); ok {
-		t.Name = v.Str()
-	}
-	if v, ok := attrs.Get(history.AttrIsolation); ok {
-		t.Isolation = v.Str()
-	}
-	if v, ok := attrs.Get(history.AttrSource); ok {
-		t.Source = v.Str()
-	}
-	if v, ok := attrs.Get(history.AttrXids); ok && v.Type() == pcommon.ValueTypeSlice {
-		s := v.Slice()
-		for i := 0; i < s.Len(); i++ {
-			t.Xids = append(t.Xids, uint32(s.At(i).Int()))
+	// One pass over the attributes. When a key appears twice the first one
+	// counts, like Map.Get.
+	var hist pcommon.Value
+	var seen [6]bool
+	first := func(i int) bool {
+		if seen[i] {
+			return false
 		}
+		seen[i] = true
+		return true
 	}
-	v, ok := attrs.Get(history.AttrHistory)
-	if !ok {
+	span.Attributes().Range(func(k string, v pcommon.Value) bool {
+		switch k {
+		case history.AttrTxnID:
+			if first(0) {
+				t.ID = v.Str()
+			}
+		case history.AttrTxnName:
+			if first(1) {
+				t.Name = v.Str()
+			}
+		case history.AttrIsolation:
+			if first(2) {
+				t.Isolation = v.Str()
+			}
+		case history.AttrSource:
+			if first(3) {
+				t.Source = v.Str()
+			}
+		case history.AttrXids:
+			if first(4) && v.Type() == pcommon.ValueTypeSlice {
+				s := v.Slice()
+				t.Xids = make([]uint32, s.Len())
+				for i := range t.Xids {
+					t.Xids[i] = uint32(s.At(i).Int())
+				}
+			}
+		case history.AttrHistory:
+			if first(5) {
+				hist = v
+			}
+		}
+		return true
+	})
+	if t.ID == "" {
+		t.ID = t.SpanID
+	}
+	if !seen[5] {
 		return nil, errMissingHistory
 	}
-	if err := history.DecodeHistory(v.Str(), t); err != nil {
+	if err := history.DecodeHistory(hist.Str(), t); err != nil {
 		return nil, err
 	}
 	return t, nil

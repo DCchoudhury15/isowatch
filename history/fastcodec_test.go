@@ -121,12 +121,45 @@ var oddHistories = []string{
 	`{"q":["café"]}`,
 	"{\"q\":[\"bad\xff\"]}",
 	"{\"q\":[\"ctl\x01\"]}",
+	"{\"q\":[\"abcdefgh\x1fij\", \"abcdefghi\x7f\"]}",
+	"{\"q\":[\"abcdefghij\xc3\xa9klmnop\"]}",
+	`{"q":["abcdefghij\"klmnop", "x\\"]}`,
+	`{"q":["abcdefghij\u0041"]}`,
 	`{"q":["a"]} x`,
 	`{"q":["a"],}`,
 	`{"q":["a",]}`,
 	`{"q":["a"]`,
 	`[]`,
 	``,
+}
+
+// plainRun checks 8 bytes at a time. It must agree with a byte by byte
+// check for every byte value at every position, including the ends of
+// each 8 byte block and the short tail.
+func TestPlainRunMatchesByteLoop(t *testing.T) {
+	slow := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			if s[i] < 0x20 || s[i] >= 0x80 {
+				return false
+			}
+		}
+		return true
+	}
+	for n := 0; n <= 20; n++ {
+		base := []byte(strings.Repeat("a", n))
+		if plainRun(string(base)) != true {
+			t.Fatalf("%q must be plain", base)
+		}
+		for p := 0; p < n; p++ {
+			for b := 0; b < 256; b++ {
+				x := append([]byte(nil), base...)
+				x[p] = byte(b)
+				if got, want := plainRun(string(x)), slow(string(x)); got != want {
+					t.Fatalf("len %d, byte %#x at %d: plainRun %v, want %v", n, b, p, got, want)
+				}
+			}
+		}
+	}
 }
 
 func TestDecodeOddInputs(t *testing.T) {

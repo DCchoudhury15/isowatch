@@ -201,15 +201,24 @@ func (d *decoder) next(closing byte) (more, ok bool) {
 	return false, d.eat(closing)
 }
 
-// reads reads the "r" array. Like encoding/json, [] gives an empty slice,
-// not nil.
+// exact returns a copy of s with no spare room, so the slice kept with
+// the transaction is allocated once and at its exact size. Like
+// encoding/json, an empty array gives an empty slice, not nil.
+func exact[T any](s []T) []T {
+	out := make([]T, len(s))
+	copy(out, s)
+	return out
+}
+
+// reads reads the "r" array.
 func (d *decoder) reads() ([]Read, bool) {
-	out := []Read{}
+	var buf [4]Read
+	out := buf[:0]
 	if !d.eat('[') {
 		return nil, false
 	}
 	if d.eat(']') {
-		return out, true
+		return exact(out), true
 	}
 	for {
 		var r Read
@@ -254,19 +263,20 @@ func (d *decoder) reads() ([]Read, bool) {
 			return nil, false
 		}
 		if !more {
-			return out, true
+			return exact(out), true
 		}
 	}
 }
 
 // writes reads the "w" array.
 func (d *decoder) writes() ([]Write, bool) {
-	out := []Write{}
+	var buf [4]Write
+	out := buf[:0]
 	if !d.eat('[') {
 		return nil, false
 	}
 	if d.eat(']') {
-		return out, true
+		return exact(out), true
 	}
 	for {
 		var w Write
@@ -315,19 +325,20 @@ func (d *decoder) writes() ([]Write, bool) {
 			return nil, false
 		}
 		if !more {
-			return out, true
+			return exact(out), true
 		}
 	}
 }
 
 // strs reads the "q" array of strings.
 func (d *decoder) strs() ([]string, bool) {
-	out := []string{}
+	var buf [8]string
+	out := buf[:0]
 	if !d.eat('[') {
 		return nil, false
 	}
 	if d.eat(']') {
-		return out, true
+		return exact(out), true
 	}
 	for {
 		x, ok := d.str()
@@ -340,7 +351,7 @@ func (d *decoder) strs() ([]string, bool) {
 			return nil, false
 		}
 		if !more {
-			return out, true
+			return exact(out), true
 		}
 	}
 }
@@ -364,12 +375,44 @@ func (d *decoder) space() {
 }
 
 func (d *decoder) eat(c byte) bool {
+	// EncodeHistory writes no spaces, so check for c first.
+	if d.i < len(d.s) && d.s[d.i] == c {
+		d.i++
+		return true
+	}
 	d.space()
 	if d.i < len(d.s) && d.s[d.i] == c {
 		d.i++
 		return true
 	}
 	return false
+}
+
+// Masks for looking at 8 bytes at once.
+const (
+	ones  = 0x0101010101010101
+	highs = 0x8080808080808080
+)
+
+// plainRun reports whether s has only bytes from 0x20 to 0x7f: no control
+// byte and nothing outside ASCII. It looks at 8 bytes at a time: a byte
+// below 0x20 turns on its high bit in x - 0x20 per byte (while its own
+// high bit is off), and a byte from 0x80 has its high bit on already.
+func plainRun(s string) bool {
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		x := uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
+			uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
+		if (x|((x-0x20*ones)&^x))&highs != 0 {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // str reads a string. One without escapes, in valid UTF-8, is a slice of
@@ -380,6 +423,15 @@ func (d *decoder) str() (string, bool) {
 		return "", false
 	}
 	start := d.i
+	// Usually the next quote ends the string and there is no backslash
+	// before it. strings.IndexByte finds both quickly.
+	if q := strings.IndexByte(d.s[start:], '"'); q >= 0 {
+		raw := d.s[start : start+q]
+		if strings.IndexByte(raw, '\\') < 0 && plainRun(raw) {
+			d.i = start + q + 1
+			return raw, true
+		}
+	}
 	escaped, wide := false, false
 	for d.i < len(d.s) {
 		c := d.s[d.i]
