@@ -15,6 +15,10 @@
 //
 // Transactions may arrive in any order. Edges are found from both sides, so a
 // cycle is found when its last transaction arrives.
+//
+// A row version is named by the transaction's source (the PostgreSQL
+// cluster), the table, the primary key and the xmin, so transactions from
+// several clusters can share one Checker.
 package checker
 
 import (
@@ -52,13 +56,18 @@ const (
 type Options struct {
 	// Window is how long a committed transaction is kept. A cycle can only
 	// form between transactions that overlap in time, so the window must be
-	// longer than your longest transaction. Default: 2 minutes.
+	// longer than your longest transaction. Default: 2 minutes. With
+	// ByTrace, a request that runs longer than the window keeps only its
+	// transactions from the last Window.
 	Window time.Duration
 	// GroupBy decides what a node is. Default: ByTransaction.
 	GroupBy GroupMode
 	// MaxDepth limits cycle length. Default: 16.
 	MaxDepth int
 	// MaxVisit limits how many nodes one search may visit. Default: 10000.
+	// All searches for one new transaction together visit at most 16 times
+	// MaxVisit nodes, so a transaction linked to thousands of others cannot
+	// stall the checker. Cycles of two are always found.
 	MaxVisit int
 	// IgnoreTables lists tables where anomalies are acceptable. An anomaly is
 	// ignored when every row in its cycle belongs to one of these tables.
@@ -75,6 +84,8 @@ type Edge struct {
 	To      string          `json:"to"`
 	Kind    EdgeKind        `json:"kind"`
 	Version history.Version `json:"version"` // the row version that links them
+
+	vk string // index key of Version, with the source
 }
 
 type writeRef struct {
@@ -86,10 +97,24 @@ type writeRef struct {
 type node struct {
 	id         string
 	txns       []*history.Txn
+	xids       map[xidKey]int               // xids of all txns, only once there are two or more
 	out        map[string]map[EdgeKind]Edge // to -> kind -> edge
 	in         map[string]bool              // nodes with an edge into this one
 	versions   map[string]bool              // version keys this node is indexed under
 	lastCommit time.Time
+}
+
+// xidKey is a transaction id on one source. Two clusters can use the same
+// xid for different transactions.
+type xidKey struct {
+	src string
+	xid uint32
+}
+
+// expiring is one transaction waiting to leave the window.
+type expiring struct {
+	n *node
+	t *history.Txn
 }
 
 // Stats are running counters.
@@ -106,14 +131,17 @@ type Stats struct {
 type Checker struct {
 	opts Options
 
-	mu          sync.Mutex
-	nodes       map[string]*node
-	writer      map[string]writeRef // version -> who wrote it
-	overwriter  map[string]writeRef // version -> who replaced it
-	readers     map[string][]string // version -> nodes that read it
-	reported    map[string]time.Time
-	stats       Stats
-	lastEvicted time.Time
+	mu         sync.Mutex
+	nodes      map[string]*node
+	writer     map[string]writeRef                    // version -> who wrote it
+	overwriter map[string]writeRef                    // version -> who replaced it
+	readers    map[string]*smallMap[string, struct{}] // version -> nodes that read it
+	reported   map[string]time.Time
+	expiry     timeHeap[expiring] // one entry per transaction, by commit time
+	reportedAt timeHeap[string]   // one entry per reported cycle
+	lost       lostIndex
+	stats      Stats
+	visits     int64 // nodes visited by cycle searches so far (for tests)
 }
 
 // New returns a Checker.
@@ -132,8 +160,9 @@ func New(opts Options) *Checker {
 		nodes:      map[string]*node{},
 		writer:     map[string]writeRef{},
 		overwriter: map[string]writeRef{},
-		readers:    map[string][]string{},
+		readers:    map[string]*smallMap[string, struct{}]{},
 		reported:   map[string]time.Time{},
+		lost:       newLostIndex(),
 	}
 }
 
@@ -153,10 +182,39 @@ func (c *Checker) nodeID(t *history.Txn) string {
 	return t.ID
 }
 
-// owns reports whether any transaction in the node wrote the given xmin.
-func (n *node) owns(xmin uint32) bool {
+// add puts a transaction into the node.
+func (n *node) add(t *history.Txn) {
+	n.txns = append(n.txns, t)
+	if t.Commit.After(n.lastCommit) {
+		n.lastCommit = t.Commit
+	}
+	if n.xids != nil {
+		n.addXids(t, 1)
+	} else if len(n.txns) == 2 {
+		n.xids = map[xidKey]int{}
+		for _, x := range n.txns {
+			n.addXids(x, 1)
+		}
+	}
+}
+
+func (n *node) addXids(t *history.Txn, d int) {
+	for _, x := range t.Xids {
+		k := xidKey{t.Source, x}
+		if n.xids[k] += d; n.xids[k] <= 0 {
+			delete(n.xids, k)
+		}
+	}
+}
+
+// owns reports whether any transaction in the node wrote the given xmin on
+// the given source.
+func (n *node) owns(src string, xmin uint32) bool {
+	if n.xids != nil {
+		return n.xids[xidKey{src, xmin}] > 0
+	}
 	for _, t := range n.txns {
-		if t.Owns(xmin) {
+		if t.Source == src && t.Owns(xmin) {
 			return true
 		}
 	}
@@ -180,10 +238,9 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 		}
 		c.nodes[id] = n
 	}
-	n.txns = append(n.txns, t)
-	if t.Commit.After(n.lastCommit) {
-		n.lastCommit = t.Commit
-	}
+	n.add(t)
+	c.expiry.push(t.Commit, expiring{n: n, t: t})
+	src := t.Source
 
 	// 1. Index the versions this transaction created. Transactions can
 	// arrive in any order, so also link to anyone who already arrived and
@@ -194,37 +251,44 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 		if !ok {
 			continue
 		}
-		k := v.String()
+		k := vkey(src, v)
 		if _, exists := c.writer[k]; !exists {
 			c.writer[k] = writeRef{node: id, txn: t, write: w}
 			n.versions[k] = true
 		}
 		if o, ok := c.overwriter[k]; ok && o.node != id {
-			c.addEdge(id, o.node, WW, v)
+			c.addEdge(id, o.node, WW, v, k)
 		}
-		for _, rd := range c.readers[k] {
-			if rd != id {
-				c.addEdge(id, rd, WR, v)
-			}
+		if rs := c.readers[k]; rs != nil {
+			rs.each(func(rd string, _ struct{}) {
+				if rd != id {
+					c.addEdge(id, rd, WR, v, k)
+				}
+			})
 		}
 	}
 
 	// 2. Reads: who wrote what we read (wr), and who replaced it (rw).
 	for _, r := range t.Reads {
-		if n.owns(r.Xmin) {
+		if n.owns(src, r.Xmin) {
 			continue // reading our own write is not a dependency
 		}
 		v := r.Version()
-		k := v.String()
+		k := vkey(src, v)
 		if w, ok := c.writer[k]; ok && w.node != id {
-			c.addEdge(w.node, id, WR, v)
+			c.addEdge(w.node, id, WR, v, k)
 		}
-		if !contains(c.readers[k], id) {
-			c.readers[k] = append(c.readers[k], id)
+		rs := c.readers[k]
+		if rs == nil {
+			rs = &smallMap[string, struct{}]{}
+			c.readers[k] = rs
+		}
+		if _, ok := rs.get(id); !ok {
+			rs.put(id, struct{}{})
 			n.versions[k] = true
 		}
 		if o, ok := c.overwriter[k]; ok && o.node != id {
-			c.addEdge(id, o.node, RW, v)
+			c.addEdge(id, o.node, RW, v, k)
 		}
 	}
 
@@ -238,23 +302,26 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 		// Updating a row twice in one transaction replaces our own first
 		// version. Both versions share our xmin, so this is not a dependency
 		// and must not mark us as the overwriter of that version.
-		if n.owns(v.Xmin) {
+		if n.owns(src, v.Xmin) {
 			continue
 		}
-		k := v.String()
+		k := vkey(src, v)
 		if _, exists := c.overwriter[k]; !exists {
 			c.overwriter[k] = writeRef{node: id, txn: t, write: w}
 			n.versions[k] = true
 		}
 		if wr, ok := c.writer[k]; ok && wr.node != id {
-			c.addEdge(wr.node, id, WW, v)
+			c.addEdge(wr.node, id, WW, v, k)
 		}
-		for _, rd := range c.readers[k] {
-			if rd != id {
-				c.addEdge(rd, id, RW, v)
-			}
+		if rs := c.readers[k]; rs != nil {
+			rs.each(func(rd string, _ struct{}) {
+				if rd != id {
+					c.addEdge(rd, id, RW, v, k)
+				}
+			})
 		}
 	}
+	c.lost.add(c, n, t)
 
 	// 4. Every new edge touches this node, so every new cycle passes
 	// through it. Look for the shortest cycle through each neighbor.
@@ -265,6 +332,7 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 			continue
 		}
 		c.reported[key] = t.Commit
+		c.reportedAt.push(t.Commit, key)
 		a := c.describe(cyc)
 		if c.ignored(a) {
 			c.stats.Suppressed++
@@ -318,7 +386,7 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-func (c *Checker) addEdge(from, to string, kind EdgeKind, v history.Version) {
+func (c *Checker) addEdge(from, to string, kind EdgeKind, v history.Version, vk string) {
 	if from == to {
 		return
 	}
@@ -334,7 +402,7 @@ func (c *Checker) addEdge(from, to string, kind EdgeKind, v history.Version) {
 	if _, ok := m[kind]; ok {
 		return
 	}
-	m[kind] = Edge{From: from, To: to, Kind: kind, Version: v}
+	m[kind] = Edge{From: from, To: to, Kind: kind, Version: v, vk: vk}
 	tn.in[from] = true
 	c.stats.Edges++
 }
@@ -350,9 +418,23 @@ func bestEdge(m map[EdgeKind]Edge) Edge {
 	return Edge{}
 }
 
+// perTargetMax sets the search budget of one Add: perTargetMax * MaxVisit
+// node visits in all. A transaction linked to many others (for example a
+// long report that read thousands of rows others had already replaced)
+// would otherwise get a full search for each of them.
+const perTargetMax = 16
+
 // cyclesThrough returns, for each out-neighbor X of n, the shortest cycle
 // n -> X -> ... -> n (if one exists).
+//
+// Cycles of two (X has an edge straight back to n) are found first, for
+// every X, without using the budget: most anomalies are cycles of two. Then
+// each other X gets a search from X to n, until the budget is spent. A cycle
+// that is not found because of the budget can only be missed, never made up.
 func (c *Checker) cyclesThrough(n *node) [][]Edge {
+	if len(n.out) == 0 || len(n.in) == 0 {
+		return nil // a cycle through n needs an edge out and an edge in
+	}
 	var cycles [][]Edge
 	seen := map[string]bool{}
 	targets := make([]string, 0, len(n.out))
@@ -360,8 +442,25 @@ func (c *Checker) cyclesThrough(n *node) [][]Edge {
 		targets = append(targets, to)
 	}
 	sort.Strings(targets) // deterministic results
-	for _, x := range targets {
-		path := c.shortestPath(x, n.id)
+	paths := make([][]Edge, len(targets))
+	for i, x := range targets {
+		if !n.in[x] {
+			continue
+		}
+		if xn := c.nodes[x]; xn != nil {
+			if m := xn.out[n.id]; m != nil {
+				paths[i] = []Edge{bestEdge(m)}
+			}
+		}
+	}
+	budget := perTargetMax * c.opts.MaxVisit
+	for i, x := range targets {
+		if paths[i] == nil && budget > 0 {
+			paths[i] = c.shortestPath(x, n.id, &budget)
+		}
+	}
+	for i, x := range targets {
+		path := paths[i]
 		if path == nil {
 			continue
 		}
@@ -375,8 +474,9 @@ func (c *Checker) cyclesThrough(n *node) [][]Edge {
 	return cycles
 }
 
-// shortestPath finds the shortest edge path from -> to with BFS.
-func (c *Checker) shortestPath(from, to string) []Edge {
+// shortestPath finds the shortest edge path from -> to with BFS. It visits
+// at most MaxVisit nodes, and takes each visit from budget.
+func (c *Checker) shortestPath(from, to string, budget *int) []Edge {
 	if from == to {
 		return []Edge{}
 	}
@@ -404,7 +504,9 @@ func (c *Checker) shortestPath(from, to string) []Edge {
 					continue
 				}
 				visits++
-				if visits > c.opts.MaxVisit {
+				*budget--
+				c.visits++
+				if visits > c.opts.MaxVisit || *budget < 0 {
 					return nil
 				}
 				parent[o] = step{prev: id, edge: bestEdge(nd.out[o])}
@@ -433,7 +535,12 @@ func cycleKey(cyc []Edge) string {
 }
 
 // Evict drops transactions that committed more than Window before now.
-// Call it on a timer (for example every few seconds) to bound memory.
+// Call it on a timer (for example every few seconds) to bound memory. It
+// only looks at the transactions that left the window, not at every
+// transaction it holds.
+//
+// It returns how many nodes it removed. With ByTrace, a request that is
+// still running keeps its node, and only its old transactions are dropped.
 func (c *Checker) Evict(now time.Time) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -442,50 +549,164 @@ func (c *Checker) Evict(now time.Time) int {
 
 func (c *Checker) evictLocked(now time.Time) int {
 	cutoff := now.Add(-c.opts.Window)
-	removed := 0
-	for id, n := range c.nodes {
-		if !n.lastCommit.Before(cutoff) {
+	var whole []*node
+	removing := map[*node]bool{}
+	partial := map[*node]map[*history.Txn]bool{}
+	for {
+		at, ok := c.expiry.oldest()
+		if !ok || !at.Before(cutoff) {
+			break
+		}
+		e := c.expiry.pop().v
+		n := e.n
+		if c.nodes[n.id] != n || removing[n] {
+			continue // already gone, or a newer node with the same id
+		}
+		if n.lastCommit.Before(cutoff) {
+			removing[n] = true
+			whole = append(whole, n)
 			continue
 		}
-		for k := range n.versions {
-			if w, ok := c.writer[k]; ok && w.node == id {
-				delete(c.writer, k)
-			}
-			if o, ok := c.overwriter[k]; ok && o.node == id {
-				delete(c.overwriter, k)
-			}
-			if rs, ok := c.readers[k]; ok {
-				kept := rs[:0]
-				for _, r := range rs {
-					if r != id {
-						kept = append(kept, r)
-					}
-				}
-				if len(kept) == 0 {
-					delete(c.readers, k)
-				} else {
-					c.readers[k] = kept
-				}
-			}
+		if partial[n] == nil {
+			partial[n] = map[*history.Txn]bool{}
 		}
-		for from := range n.in {
-			if fn := c.nodes[from]; fn != nil {
-				delete(fn.out, id)
-			}
-		}
-		for to := range n.out {
-			if tn := c.nodes[to]; tn != nil {
-				delete(tn.in, id)
-			}
-		}
-		delete(c.nodes, id)
-		removed++
+		partial[n][e.t] = true
 	}
-	for k, at := range c.reported {
-		if at.Before(cutoff) {
+	for _, n := range whole {
+		c.removeNode(n)
+	}
+	for n, gone := range partial {
+		if !removing[n] {
+			c.removeTxns(n, gone)
+		}
+	}
+	for {
+		at, ok := c.reportedAt.oldest()
+		if !ok || !at.Before(cutoff) {
+			break
+		}
+		k := c.reportedAt.pop().v
+		if r, ok := c.reported[k]; ok && !r.After(at) {
 			delete(c.reported, k)
 		}
 	}
-	c.stats.Evicted += int64(removed)
-	return removed
+	c.stats.Evicted += int64(len(whole))
+	return len(whole)
+}
+
+// removeNode forgets a node and everything indexed under it.
+func (c *Checker) removeNode(n *node) {
+	id := n.id
+	for k := range n.versions {
+		c.unindex(k, id)
+	}
+	for from := range n.in {
+		if fn := c.nodes[from]; fn != nil {
+			delete(fn.out, id)
+		}
+	}
+	for to := range n.out {
+		if tn := c.nodes[to]; tn != nil {
+			delete(tn.in, id)
+		}
+	}
+	for _, t := range n.txns {
+		c.lost.remove(c, t)
+	}
+	delete(c.nodes, id)
+}
+
+// unindex removes a node from the indexes of one version.
+func (c *Checker) unindex(k, id string) {
+	if w, ok := c.writer[k]; ok && w.node == id {
+		delete(c.writer, k)
+	}
+	if o, ok := c.overwriter[k]; ok && o.node == id {
+		delete(c.overwriter, k)
+	}
+	if rs := c.readers[k]; rs != nil {
+		rs.del(id)
+		if rs.len() == 0 {
+			delete(c.readers, k)
+		}
+	}
+}
+
+// removeTxns drops some transactions from a node that stays (ByTrace: a
+// request that runs longer than the window). Versions and edges that only
+// the dropped transactions had are forgotten. An edge between two nodes is
+// kept once per kind, so an edge that a remaining transaction could also
+// justify may be dropped too. That can only hide an anomaly, never invent
+// one.
+func (c *Checker) removeTxns(n *node, gone map[*history.Txn]bool) {
+	keep := make([]*history.Txn, 0, len(n.txns))
+	for _, t := range n.txns {
+		if gone[t] {
+			c.lost.remove(c, t)
+			if n.xids != nil {
+				n.addXids(t, -1)
+			}
+			continue
+		}
+		keep = append(keep, t)
+	}
+	n.txns = keep
+
+	still := map[string]bool{}
+	for _, t := range keep {
+		for _, r := range t.Reads {
+			still[vkey(t.Source, r.Version())] = true
+		}
+		for _, w := range t.Writes {
+			if v, ok := w.Created(); ok {
+				still[vkey(t.Source, v)] = true
+			}
+			if v, ok := w.Replaced(); ok {
+				still[vkey(t.Source, v)] = true
+			}
+		}
+	}
+	for k := range n.versions {
+		if !still[k] {
+			c.unindex(k, n.id)
+			delete(n.versions, k)
+			continue
+		}
+		if w, ok := c.writer[k]; ok && w.node == n.id && gone[w.txn] {
+			delete(c.writer, k)
+		}
+		if o, ok := c.overwriter[k]; ok && o.node == n.id && gone[o.txn] {
+			delete(c.overwriter, k)
+		}
+	}
+	for to, m := range n.out {
+		for kind, e := range m {
+			if !still[e.vk] {
+				delete(m, kind)
+			}
+		}
+		if len(m) == 0 {
+			delete(n.out, to)
+			if tn := c.nodes[to]; tn != nil {
+				delete(tn.in, n.id)
+			}
+		}
+	}
+	for from := range n.in {
+		fn := c.nodes[from]
+		if fn == nil {
+			delete(n.in, from)
+			continue
+		}
+		m := fn.out[n.id]
+		for kind, e := range m {
+			if !still[e.vk] {
+				delete(m, kind)
+			}
+		}
+		if len(m) == 0 {
+			delete(fn.out, n.id)
+			delete(n.in, from)
+		}
+	}
 }

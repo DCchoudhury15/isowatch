@@ -75,6 +75,10 @@ type Txn struct {
 	// Name is an optional label for the kind of transaction, like "deposit".
 	// Names let you ignore or protect a kind of transaction.
 	Name string `json:"name,omitempty"`
+	// Source names the PostgreSQL cluster the transaction ran on. Row
+	// versions from different sources never match, even when table, key and
+	// xmin are the same. By default it is the cluster's system identifier.
+	Source string `json:"src,omitempty"`
 	// Xids are every PostgreSQL transaction id this transaction wrote with:
 	// the top level id plus any savepoint (subtransaction) ids.
 	Xids      []uint32  `json:"xids,omitempty"`

@@ -182,11 +182,13 @@ func (c *Checker) stepsFor(e Edge) []Step {
 	case RW:
 		fromAct, toAct = "read", "replaced"
 	}
-	return []Step{c.step(e.From, v, fromAct), c.step(e.To, v, toAct)}
+	return []Step{c.step(e.From, v, e.vk, fromAct), c.step(e.To, v, e.vk, toAct)}
 }
 
 // step finds which transaction in a node did the action on v, and its SQL.
-func (c *Checker) step(nodeID string, v history.Version, action string) Step {
+// vk is the index key of v, which also names its source: a node of a
+// request that used two clusters can hold the same version on both.
+func (c *Checker) step(nodeID string, v history.Version, vk, action string) Step {
 	st := Step{Action: action, Table: v.Table, Key: v.Key, Xmin: v.Xmin}
 	n := c.nodes[nodeID]
 	if n == nil {
@@ -196,6 +198,9 @@ func (c *Checker) step(nodeID string, v history.Version, action string) Step {
 		st.Txn, st.Trace, st.Name, st.SQL = t.ID, t.TraceID, t.Name, t.Statement(q)
 	}
 	for _, t := range n.txns {
+		if vk != "" && vkey(t.Source, v) != vk {
+			continue
+		}
 		switch action {
 		case "read":
 			for _, r := range t.Reads {
@@ -305,7 +310,8 @@ func baseRead(t *history.Txn, w *history.Write, row history.Version) *history.Re
 // mode a request can read a row in one transaction and write it in a later
 // one (for example two statements run outside a transaction). When t did
 // not read the row itself, the last read of the row by a transaction of the
-// same request that committed before t started counts as the base. A read
+// same request, on the same cluster, that committed before t started counts
+// as the base. A read
 // that may have overlapped t is not used: missing a base read can only make
 // counts smaller, never invent an anomaly.
 func (c *Checker) basedOn(n *node, t *history.Txn, w *history.Write, row history.Version) *history.Read {
@@ -315,7 +321,7 @@ func (c *Checker) basedOn(n *node, t *history.Txn, w *history.Write, row history
 	var best *history.Read
 	var bestAt time.Time
 	for _, o := range n.txns {
-		if o == t || o.Commit.IsZero() || o.Commit.After(t.Start) {
+		if o == t || o.Source != t.Source || o.Commit.IsZero() || o.Commit.After(t.Start) {
 			continue
 		}
 		for i := range o.Reads {
@@ -347,7 +353,7 @@ func (c *Checker) skippedRange(n *node, t *history.Txn, w *history.Write) []hist
 	cur := replaced
 	for steps := 0; steps < 100000 && cur.Xmin != seen.Xmin; steps++ {
 		out = append(out, cur)
-		ref, ok := c.writer[cur.String()]
+		ref, ok := c.writer[vkey(t.Source, cur)]
 		if !ok {
 			break // older history was evicted or never captured
 		}
@@ -378,80 +384,6 @@ func (c *Checker) skippedIn(cyc []Edge) int {
 		}
 	}
 	return best
-}
-
-// LostWrites counts writes, among transactions still in the window, whose
-// effect never reached the current state of their row.
-//
-// For each row we start from its newest version(s) and follow "this write
-// was based on that read" back in time. Those versions survived. A version
-// is lost when it is not on that path AND some later writer replaced it
-// without seeing it. Blind writes (no read first) are last-writer-wins on
-// purpose and are not counted.
-//
-// For a counter where every transaction does n = n + 1 through a read and a
-// write, this equals the number of increments that went missing.
-func (c *Checker) LostWrites() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Versions some writer skipped.
-	skipped := map[string]bool{}
-	var starts []history.Version
-	for _, n := range c.nodes {
-		for _, t := range n.txns {
-			for i := range t.Writes {
-				w := &t.Writes[i]
-				for _, v := range c.skippedRange(n, t, w) {
-					skipped[v.String()] = true
-				}
-				if created, ok := w.Created(); ok {
-					if _, replaced := c.overwriter[created.String()]; !replaced {
-						starts = append(starts, created)
-					}
-				} else if old, ok := w.Replaced(); ok {
-					// A delete: what it was based on survived until it.
-					if r := c.basedOn(n, t, w, old); r != nil {
-						starts = append(starts, r.Version())
-					}
-				}
-			}
-		}
-	}
-
-	// Walk back from each newest version along "based on" links.
-	survived := map[string]bool{}
-	for _, v := range starts {
-		cur := v
-		for steps := 0; steps < 100000; steps++ {
-			k := cur.String()
-			if survived[k] {
-				break
-			}
-			survived[k] = true
-			ref, ok := c.writer[k]
-			if !ok {
-				break
-			}
-			old, ok := ref.write.Replaced()
-			if !ok {
-				break
-			}
-			r := c.basedOn(c.nodes[ref.node], ref.txn, ref.write, old)
-			if r == nil {
-				break // blind write: it was not based on anything
-			}
-			cur = r.Version()
-		}
-	}
-
-	lost := 0
-	for k := range skipped {
-		if !survived[k] {
-			lost++
-		}
-	}
-	return lost
 }
 
 func shortID(id string) string {

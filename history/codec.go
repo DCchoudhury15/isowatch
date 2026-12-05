@@ -16,6 +16,7 @@ const (
 	AttrTxnName   = "isowatch.txn.name"
 	AttrIsolation = "isowatch.txn.isolation"
 	AttrXids      = "isowatch.txn.xids"
+	AttrSource    = "isowatch.txn.source"
 	AttrHistory   = "isowatch.txn.history"
 	SchemaVersion = 1
 )
