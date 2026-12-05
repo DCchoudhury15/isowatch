@@ -150,3 +150,17 @@ func TestHiddenColumnsHaveUniqueNames(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", p.SQL, want)
 	}
 }
+
+// With MaxAggRows, the hidden list of an aggregate is picked by an inner
+// query with LIMIT, so PostgreSQL stops early. The aggregate itself is not
+// changed.
+func TestAggregateCap(t *testing.T) {
+	p := MakeWith("SELECT count(*) FROM accounts WHERE balance > $1", cat, Options{MaxAggRows: 3})
+	want := "SELECT count(*), (SELECT COALESCE(json_agg(_isowatch_rows.r), '[]'::pg_catalog.json) FROM (SELECT json_build_array(accounts.xmin::text, accounts.id::text) AS r FROM accounts WHERE balance > $1 LIMIT 3) _isowatch_rows)::text AS __isowatch_0 FROM accounts WHERE balance > $1"
+	if p.Kind != AggRead || p.Hidden != 1 || p.SQL != want {
+		t.Fatalf("got kind %v hidden %d\n %s\nwant\n %s", p.Kind, p.Hidden, p.SQL, want)
+	}
+	if p := MakeWith("SELECT count(*) FROM accounts", cat, Options{}); strings.Contains(p.SQL, "LIMIT") {
+		t.Fatalf("no cap asked, got %s", p.SQL)
+	}
+}

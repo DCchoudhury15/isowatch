@@ -274,7 +274,17 @@ func (m *Monitor) Lookup(schema, name string) (*rewrite.Table, bool) {
 const planCacheSize = 2048
 
 func (m *Monitor) plan(sql string) *rewrite.Plan {
-	return m.plans.Get(sql, func() *rewrite.Plan { return rewrite.Make(sql, m) })
+	return m.plans.Get(sql, func() *rewrite.Plan { return rewrite.MakeWith(sql, m, m.RewriteOptions()) })
+}
+
+// RewriteOptions are the options the Monitor plans statements with. An
+// aggregate lists at most one row more than Config.MaxReads, so PostgreSQL
+// stops early and a cut is still seen.
+func (m *Monitor) RewriteOptions() rewrite.Options {
+	if m.maxReads < 0 {
+		return rewrite.Options{}
+	}
+	return rewrite.Options{MaxAggRows: m.maxReads + 1}
 }
 
 func (m *Monitor) countUntracked(p *rewrite.Plan) {

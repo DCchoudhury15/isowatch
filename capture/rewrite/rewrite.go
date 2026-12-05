@@ -110,15 +110,28 @@ const (
 	reasonStatementType = "statement type not tracked"
 )
 
-// Make plans one SQL string.
-func Make(sql string, cat Catalog) *Plan {
+// Options change how statements are rewritten.
+type Options struct {
+	// MaxAggRows caps how many row versions the hidden column of an
+	// aggregate lists, so PostgreSQL can stop early instead of building a
+	// list of every row a big count(*) read. 0 means no cap. Set it one
+	// above the most reads a transaction records, so the caller can still
+	// tell that rows were cut.
+	MaxAggRows int
+}
+
+// Make plans one SQL string, with no cap on aggregate rows.
+func Make(sql string, cat Catalog) *Plan { return MakeWith(sql, cat, Options{}) }
+
+// MakeWith plans one SQL string.
+func MakeWith(sql string, cat Catalog, o Options) *Plan {
 	tree, err := pg_query.Parse(sql)
 	if err != nil {
 		return &Plan{Kind: Untracked, SQL: sql, Reason: "parse error", Watched: true}
 	}
 	// Look for watched tables before planning, which changes the tree.
 	watched := usesWatched(tree, cat)
-	p := makeFromTree(sql, tree, cat)
+	p := makeFromTree(sql, tree, cat, o)
 	if p.Kind == Read || p.Kind == AggRead || p.Kind == Write {
 		watched = true
 	}
@@ -133,7 +146,7 @@ func Make(sql string, cat Catalog) *Plan {
 }
 
 // makeFromTree plans a parsed SQL string. It may change the tree.
-func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog) *Plan {
+func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog, o Options) *Plan {
 	if len(tree.Stmts) != 1 {
 		return &Plan{Kind: Untracked, SQL: sql, Reason: "multiple statements"}
 	}
@@ -161,7 +174,7 @@ func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog) *Plan {
 	var p *Plan
 	switch {
 	case stmt.GetSelectStmt() != nil:
-		p = planSelect(stmt.GetSelectStmt(), cat)
+		p = planSelect(stmt.GetSelectStmt(), cat, o)
 	case stmt.GetUpdateStmt() != nil:
 		u := stmt.GetUpdateStmt()
 		p = planWrite(u.Relation, &u.ReturningList, u.FromClause, cat)
@@ -306,7 +319,7 @@ func collectTables(items []*pg_query.Node, cat Catalog, out *[]*pg_query.RangeVa
 	}
 }
 
-func planSelect(s *pg_query.SelectStmt, cat Catalog) *Plan {
+func planSelect(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 	switch {
 	case s.Op != pg_query.SetOperation_SET_OPERATION_UNDEFINED && s.Op != pg_query.SetOperation_SETOP_NONE:
 		return &Plan{Kind: Untracked, Reason: "UNION, INTERSECT or EXCEPT"}
@@ -325,12 +338,12 @@ func planSelect(s *pg_query.SelectStmt, cat Catalog) *Plan {
 	}
 	for _, t := range s.TargetList {
 		if hasAggregate(t) {
-			return planAggregate(s, cat)
+			return planAggregate(s, cat, o)
 		}
 	}
-	for _, o := range s.SortClause {
-		if hasAggregate(o) {
-			return planAggregate(s, cat)
+	for _, sc := range s.SortClause {
+		if hasAggregate(sc) {
+			return planAggregate(s, cat, o)
 		}
 	}
 
@@ -463,7 +476,7 @@ func quoteIdent(s string) string {
 // Only the simplest shape is tracked: one watched table directly in FROM, no
 // window functions, no FILTER, nothing volatile. Everything else stays
 // untracked, as the package rule says.
-func planAggregate(s *pg_query.SelectStmt, cat Catalog) *Plan {
+func planAggregate(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 	if len(s.FromClause) != 1 || s.FromClause[0].GetRangeVar() == nil {
 		return &Plan{Kind: Untracked, Reason: "aggregate over a join or subquery"}
 	}
@@ -486,14 +499,19 @@ func planAggregate(s *pg_query.SelectStmt, cat Catalog) *Plan {
 	}
 
 	// Build the subquery from a template, then put copies of the real FROM
-	// and WHERE into it.
+	// and WHERE into it. With a cap, the rows are picked in an inner query
+	// with LIMIT, and only those are put in the list.
 	ref := quoteIdent(refName(rv))
 	cols := []string{ref + `."xmin"::text`}
 	for _, pk := range tbl.PK {
 		cols = append(cols, ref+"."+quoteIdent(pk)+"::text")
 	}
-	tmpl := "SELECT (SELECT coalesce(json_agg(json_build_array(" + strings.Join(cols, ", ") +
-		")), '[]'::json) FROM placeholder)::text AS " + hiddenName(0)
+	row := "json_build_array(" + strings.Join(cols, ", ") + ")"
+	tmpl := "SELECT (SELECT coalesce(json_agg(" + row + "), '[]'::json) FROM placeholder)::text AS " + hiddenName(0)
+	if o.MaxAggRows > 0 {
+		tmpl = "SELECT (SELECT coalesce(json_agg(_isowatch_rows.r), '[]'::json) FROM (SELECT " + row +
+			" AS r FROM placeholder LIMIT " + strconv.Itoa(o.MaxAggRows) + ") _isowatch_rows)::text AS " + hiddenName(0)
+	}
 	tt, err := pg_query.Parse(tmpl)
 	if err != nil {
 		return &Plan{Kind: Untracked, Reason: "aggregate template error"}
@@ -501,6 +519,9 @@ func planAggregate(s *pg_query.SelectStmt, cat Catalog) *Plan {
 	target := tt.Stmts[0].Stmt.GetSelectStmt().TargetList[0]
 	cast := target.GetResTarget().Val.GetTypeCast()
 	sub := cast.Arg.GetSubLink().Subselect.GetSelectStmt()
+	if o.MaxAggRows > 0 {
+		sub = sub.FromClause[0].GetRangeSubselect().Subquery.GetSelectStmt()
+	}
 	sub.FromClause = []*pg_query.Node{proto.Clone(s.FromClause[0]).(*pg_query.Node)}
 	if s.WhereClause != nil {
 		sub.WhereClause = proto.Clone(s.WhereClause).(*pg_query.Node)
