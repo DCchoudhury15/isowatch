@@ -34,6 +34,9 @@ func addTxnSpan(td ptrace.Traces, traceByte, spanByte byte, txn *history.Txn) {
 	for _, x := range txn.Xids {
 		xs.AppendEmpty().SetInt(int64(x))
 	}
+	if txn.Source != "" {
+		a.PutStr(history.AttrSource, txn.Source)
+	}
 	data, _ := history.EncodeHistory(txn)
 	a.PutStr(history.AttrHistory, data)
 }

@@ -23,7 +23,7 @@ import (
 	"github.com/DCchoudhury15/isowatch/protection"
 )
 
-// fakeServer answers the two queries New sends, so the store logic can be
+// fakeServer answers the queries New sends, so the store logic can be
 // tested without a database.
 type fakeServer struct{}
 
@@ -38,7 +38,10 @@ func (r fakeRow) Scan(dest ...any) error {
 
 func (fakeServer) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, "server_version_num") {
-		return fakeRow{180000, "read committed"}
+		return fakeRow{180000, "read committed", true}
+	}
+	if strings.Contains(sql, "pg_control_system") {
+		return fakeRow{"7712774237395902507"}
 	}
 	return fakeRow{"public", args[0].(string), "r", []string{"id"}, true}
 }

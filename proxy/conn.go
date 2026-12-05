@@ -85,7 +85,7 @@ type conn struct {
 
 	// Client side only.
 	portals map[string]*portal
-	qplans  map[string]*rewrite.Plan // plans for a connection with another search_path
+	qplans  *rewrite.Cache // plans for a connection with another search_path
 
 	// search_path: statements sent that may change it and are not answered
 	// yet, and whether the server reported a different one.

@@ -706,3 +706,110 @@ func TestProtectReportsOnlyNewNames(t *testing.T) {
 		t.Fatal("unprotect failed")
 	}
 }
+
+// Every transaction names its cluster: the system identifier by default,
+// or Config.Source.
+func TestTransactionsCarryTheClusterID(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	acct := table(t, pool, "id int PRIMARY KEY, balance int")
+	if _, err := pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 100)", acct)); err != nil {
+		t.Fatal(err)
+	}
+	var sysID string
+	if err := pool.QueryRow(ctx, "SELECT system_identifier::text FROM pg_control_system()").Scan(&sysID); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ configured, want string }{{"", sysID}, {"staging", "staging"}} {
+		var mu sync.Mutex
+		var got []string
+		sink := SinkFunc(func(_ context.Context, txn *history.Txn) {
+			mu.Lock()
+			got = append(got, txn.Source)
+			mu.Unlock()
+		})
+		m, err := New(ctx, pool, Config{Tables: []string{acct}, Sink: sink, Source: c.configured})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Source() != c.want {
+			t.Fatalf("Source() = %q, want %q", m.Source(), c.want)
+		}
+		err = m.Do(ctx, pool, pgx.TxOptions{}, func(tx *Tx) error {
+			_, err := tx.Exec(ctx, fmt.Sprintf("UPDATE %s SET balance = balance + 1 WHERE id = 1", acct))
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Wrap(pool).Exec(ctx, fmt.Sprintf("UPDATE %s SET balance = balance + 1 WHERE id = 1", acct)); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if len(got) != 2 || got[0] != c.want || got[1] != c.want {
+			t.Fatalf("configured %q: sources %q, want %q twice", c.configured, got, c.want)
+		}
+		mu.Unlock()
+	}
+}
+
+// A transaction that reads many rows records at most MaxReads of them, for
+// plain selects and for aggregates, and is counted in Stats.ReadsCut.
+func TestMaxReadsCapsTheHistory(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	acct := table(t, pool, "id int PRIMARY KEY, balance int")
+	if _, err := pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s SELECT g, 0 FROM generate_series(1, 50) g", acct)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		max, want int
+		cut       int64
+	}{{10, 10, 1}, {-1, 50, 0}, {0, 50, 0}} {
+		var mu sync.Mutex
+		var reads []int
+		sink := SinkFunc(func(_ context.Context, txn *history.Txn) {
+			mu.Lock()
+			reads = append(reads, len(txn.Reads))
+			mu.Unlock()
+		})
+		m, err := New(ctx, pool, Config{Tables: []string{acct}, Sink: sink, MaxReads: c.max})
+		if err != nil {
+			t.Fatal(err)
+		}
+		queries := []struct {
+			sql  string
+			rows int // rows the app gets back
+		}{
+			{"SELECT id, balance FROM %s", 50},
+			{"SELECT count(*) FROM %s WHERE balance = 0", 1},
+		}
+		for _, q := range queries {
+			err := m.Do(ctx, pool, pgx.TxOptions{}, func(tx *Tx) error {
+				rows, err := tx.Query(ctx, fmt.Sprintf(q.sql, acct))
+				if err != nil {
+					return err
+				}
+				n := 0
+				for rows.Next() {
+					n++
+				}
+				if n != q.rows {
+					t.Errorf("%s: the app must still get %d rows, got %d", q.sql, q.rows, n)
+				}
+				return rows.Err()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		mu.Lock()
+		if len(reads) != 2 || reads[0] != c.want || reads[1] != c.want {
+			t.Fatalf("MaxReads %d: recorded reads %v, want %d for both", c.max, reads, c.want)
+		}
+		mu.Unlock()
+		if got := m.Stats().ReadsCut; got != 2*c.cut {
+			t.Fatalf("MaxReads %d: ReadsCut = %d, want %d", c.max, got, 2*c.cut)
+		}
+	}
+}

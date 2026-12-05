@@ -174,8 +174,9 @@ func (db *DB) track(ctx context.Context, c *pgxpool.Conn, original, run string, 
 		norm = rewrite.Normalize(original)
 	}
 	st := &Tx{m: db.m, txn: history.Txn{
-		ID:   newID(),
-		Name: NameFromContext(ctx),
+		ID:     newID(),
+		Name:   NameFromContext(ctx),
+		Source: db.m.source,
 		// A statement outside a transaction runs at the session default.
 		Isolation:  db.m.defaultIso,
 		Start:      time.Now(),

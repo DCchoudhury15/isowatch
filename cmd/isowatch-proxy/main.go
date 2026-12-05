@@ -40,7 +40,7 @@ type options struct {
 	watchAll                    bool
 	sink, otlpEndpoint, groupBy string
 	otlpInsecure                bool
-	keys, httpAddr              string
+	keys, httpAddr, source      string
 	showVersion                 bool
 }
 
@@ -71,6 +71,7 @@ func parseFlags(args []string) (options, error) {
 	fs.BoolVar(&o.otlpInsecure, "otlp-insecure", envBool("ISOWATCH_OTLP_INSECURE"), "use plain HTTP for -sink otlp (ISOWATCH_OTLP_INSECURE)")
 	fs.StringVar(&o.groupBy, "group-by", env("ISOWATCH_GROUP_BY", "transaction"), `for -sink log: "transaction" or "trace" (ISOWATCH_GROUP_BY)`)
 	fs.StringVar(&o.keys, "keys", env("ISOWATCH_KEYS", "hash"), `"hash" stores a hash of primary keys, "raw" the values (ISOWATCH_KEYS)`)
+	fs.StringVar(&o.source, "source", env("ISOWATCH_SOURCE", ""), "name of this PostgreSQL cluster; default: its system identifier. Set it when clusters are copies of each other (ISOWATCH_SOURCE)")
 	fs.StringVar(&o.httpAddr, "http", env("ISOWATCH_HTTP", ""), "address for /coverage and /stats, like :9187; off when empty (ISOWATCH_HTTP)")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -132,7 +133,8 @@ func run(o options, log *slog.Logger) error {
 
 	var sink capture.Sink
 	var flush func(context.Context) error
-	var lostWrites func() int // only with the log sink
+	var lostWrites func() int                  // only with the log sink
+	var sinkStats func() capture.ExporterStats // only with the otlp sink
 	switch o.sink {
 	case "log":
 		opts := checker.Options{}
@@ -144,11 +146,14 @@ func run(o options, log *slog.Logger) error {
 		sink = cs
 		lostWrites = func() int { return cs.Checker().LostWrites() }
 	case "otlp":
-		es, err := capture.NewOTLPSink(ctx, capture.OTLPOptions{Endpoint: o.otlpEndpoint, Insecure: o.otlpInsecure, Gzip: true})
+		es, err := capture.NewOTLPSink(ctx, capture.OTLPOptions{
+			Endpoint: o.otlpEndpoint, Insecure: o.otlpInsecure, Gzip: true,
+			ExporterOptions: capture.ExporterOptions{Logger: log},
+		})
 		if err != nil {
 			return err
 		}
-		sink, flush = es, es.Shutdown
+		sink, flush, sinkStats = es, es.Shutdown, es.Stats
 	}
 
 	// The catalog is read once, with a short-lived connection.
@@ -167,6 +172,7 @@ func run(o options, log *slog.Logger) error {
 		Sink:          sink,
 		KeyMode:       keyMode,
 		Logger:        log,
+		Source:        o.source,
 	})
 	var searchPath string
 	if err == nil {
@@ -202,6 +208,9 @@ func run(o options, log *slog.Logger) error {
 			out := map[string]any{"proxy": px.Stats(), "capture": mon.Stats()}
 			if lostWrites != nil {
 				out["lost_writes"] = lostWrites()
+			}
+			if sinkStats != nil {
+				out["sink"] = sinkStats()
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		})

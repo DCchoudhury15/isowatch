@@ -82,6 +82,20 @@ type Config struct {
 	// ReportEvery is how often the coverage report is logged to Logger.
 	// 0 turns it off. Call Monitor.Close to stop it.
 	ReportEvery time.Duration
+	// Source names the PostgreSQL cluster in every transaction, so row
+	// versions from two clusters that send to one collector never match.
+	// Default: the cluster's system identifier (from pg_control_system()).
+	// Set it yourself when two clusters are physical copies of each other,
+	// for example staging restored from a disk snapshot of production:
+	// copies keep the system identifier and the xmin of every row.
+	Source string
+	// MaxReads is the most rows one transaction records as read. A
+	// transaction that reads more (a report, an export, a big count(*))
+	// would otherwise make a history of megabytes, in your app's memory and
+	// on the way to the collector. Rows past the limit are not recorded,
+	// which can hide an anomaly but never invent one, and Stats.ReadsCut
+	// counts such transactions. Default: 10,000. -1 means no limit.
+	MaxReads int
 }
 
 // Querier is the small part of pgx (Conn or Pool) that New needs.
@@ -102,6 +116,7 @@ type Stats struct {
 	Tracked   int64            // statements rewritten and recorded
 	Untracked int64            // statements run unchanged
 	Reasons   map[string]int64 // why statements were untracked
+	ReadsCut  int64            // transactions that read more than Config.MaxReads rows
 }
 
 // Monitor holds the watched tables and settings. It is safe to share.
@@ -109,9 +124,11 @@ type Monitor struct {
 	cfg        Config
 	tables     map[string]*rewrite.Table // "schema.name" -> table
 	defaultIso string
+	source     string // Config.Source, or the cluster's system identifier
+	maxReads   int    // Config.MaxReads with the default applied; -1 is no limit
+	readsCut   atomic.Int64
 
-	planMu sync.RWMutex
-	plans  map[string]*rewrite.Plan
+	plans *rewrite.Cache
 
 	committed, tracked, untracked, retried atomic.Int64
 	reasonMu                               sync.Mutex
@@ -134,6 +151,11 @@ func (m *Monitor) Close() {
 	m.stopReports()
 }
 
+// Source returns the name of the PostgreSQL cluster that this Monitor puts
+// in every transaction: Config.Source, or else the cluster's system
+// identifier.
+func (m *Monitor) Source() string { return m.source }
+
 // ErrUnsupportedServer is returned when PostgreSQL is older than 18.
 var ErrUnsupportedServer = errors.New("isowatch: PostgreSQL 18 or newer is required (it needs RETURNING old.xmin)")
 
@@ -149,6 +171,19 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.oid = to_regclass($1)`
 
+// serverInfoSQL reads the version, the default isolation level and whether
+// the role may call pg_control_system(). systemIDSQL is only run when it
+// may: PostgreSQL checks that permission when a query starts, even inside a
+// CASE branch that is never taken, and an error would abort the caller's
+// transaction if db is one.
+const (
+	serverInfoSQL = `
+SELECT current_setting('server_version_num')::int,
+       current_setting('default_transaction_isolation'),
+       has_function_privilege('pg_control_system()', 'execute')`
+	systemIDSQL = `SELECT system_identifier::text FROM pg_control_system()`
+)
+
 // New checks the database and the watched tables and returns a Monitor.
 func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 	if cfg.Sink == nil {
@@ -158,20 +193,37 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 		return nil, errors.New("isowatch: Config.Tables is empty")
 	}
 	var version int
-	var iso string
-	err := db.QueryRow(ctx, `SELECT current_setting('server_version_num')::int, current_setting('default_transaction_isolation')`).Scan(&version, &iso)
+	var iso, sysID string
+	var canReadID bool
+	err := db.QueryRow(ctx, serverInfoSQL).Scan(&version, &iso, &canReadID)
 	if err != nil {
 		return nil, fmt.Errorf("isowatch: reading server settings: %w", err)
 	}
 	if version < 180000 {
 		return nil, ErrUnsupportedServer
 	}
+	if canReadID && cfg.Source == "" {
+		if err := db.QueryRow(ctx, systemIDSQL).Scan(&sysID); err != nil {
+			return nil, fmt.Errorf("isowatch: reading the cluster's system identifier: %w", err)
+		}
+	}
 	m := &Monitor{
 		cfg:        cfg,
 		tables:     map[string]*rewrite.Table{},
 		defaultIso: iso,
-		plans:      map[string]*rewrite.Plan{},
+		source:     cfg.Source,
+		maxReads:   cfg.MaxReads,
+		plans:      rewrite.NewCache(planCacheSize),
 		reasons:    map[string]int64{},
+	}
+	if m.maxReads == 0 {
+		m.maxReads = 10_000
+	}
+	if m.source == "" {
+		m.source = sysID
+		if sysID == "" && cfg.Logger != nil {
+			cfg.Logger.Warn("isowatch: cannot read the cluster's system identifier (no EXECUTE on pg_control_system()); set Config.Source if several clusters send to one collector")
+		}
 	}
 	for _, name := range cfg.Tables {
 		var schema, rel, kind string
@@ -222,20 +274,7 @@ func (m *Monitor) Lookup(schema, name string) (*rewrite.Table, bool) {
 const planCacheSize = 2048
 
 func (m *Monitor) plan(sql string) *rewrite.Plan {
-	m.planMu.RLock()
-	p, ok := m.plans[sql]
-	m.planMu.RUnlock()
-	if ok {
-		return p
-	}
-	p = rewrite.Make(sql, m)
-	m.planMu.Lock()
-	if len(m.plans) >= planCacheSize {
-		m.plans = map[string]*rewrite.Plan{} // simple reset keeps memory bounded
-	}
-	m.plans[sql] = p
-	m.planMu.Unlock()
-	return p
+	return m.plans.Get(sql, func() *rewrite.Plan { return rewrite.Make(sql, m) })
 }
 
 func (m *Monitor) countUntracked(p *rewrite.Plan) {
@@ -261,6 +300,7 @@ func (m *Monitor) Stats() Stats {
 		Tracked:   m.tracked.Load(),
 		Untracked: m.untracked.Load(),
 		Reasons:   r,
+		ReadsCut:  m.readsCut.Load(),
 	}
 }
 

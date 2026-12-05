@@ -288,6 +288,9 @@ func decode(span ptrace.Span) (*history.Txn, error) {
 	if v, ok := attrs.Get(history.AttrIsolation); ok {
 		t.Isolation = v.Str()
 	}
+	if v, ok := attrs.Get(history.AttrSource); ok {
+		t.Source = v.Str()
+	}
 	if v, ok := attrs.Get(history.AttrXids); ok && v.Type() == pcommon.ValueTypeSlice {
 		s := v.Slice()
 		for i := 0; i < s.Len(); i++ {

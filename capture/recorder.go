@@ -31,6 +31,7 @@ func (m *Monitor) NewRecorder() *Recorder {
 		queries: map[string]int{},
 		txn: history.Txn{
 			ID:        newID(),
+			Source:    m.source,
 			Isolation: m.defaultIso,
 			Start:     time.Now(),
 		},

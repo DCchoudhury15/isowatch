@@ -81,15 +81,12 @@ func (q qualifiedCatalog) Lookup(schema, name string) (*rewrite.Table, bool) {
 }
 
 func (c *conn) qualifiedPlan(sql string) *rewrite.Plan {
-	if p, ok := c.qplans[sql]; ok {
-		return p
+	if c.qplans == nil {
+		c.qplans = rewrite.NewCache(256)
 	}
-	if c.qplans == nil || len(c.qplans) >= 256 {
-		c.qplans = map[string]*rewrite.Plan{}
-	}
-	p := rewrite.Make(sql, qualifiedCatalog{c.p.cfg.Monitor})
-	c.qplans[sql] = p
-	return p
+	return c.qplans.Get(sql, func() *rewrite.Plan {
+		return rewrite.Make(sql, qualifiedCatalog{c.p.cfg.Monitor})
+	})
 }
 
 func (c *conn) query(body []byte) error {

@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,17 +68,21 @@ func emitSpan(ctx context.Context, tracer trace.Tracer, txn *history.Txn) {
 	for i, x := range txn.Xids {
 		xids[i] = int64(x)
 	}
+	attrs := []attribute.KeyValue{
+		attribute.Int(history.AttrSchema, history.SchemaVersion),
+		attribute.String(history.AttrTxnID, txn.ID),
+		attribute.String(history.AttrTxnName, txn.Name),
+		attribute.String(history.AttrIsolation, txn.Isolation),
+		attribute.Int64Slice(history.AttrXids, xids),
+		attribute.String(history.AttrHistory, data),
+	}
+	if txn.Source != "" {
+		attrs = append(attrs, attribute.String(history.AttrSource, txn.Source))
+	}
 	_, span := tracer.Start(ctx, history.SpanName,
 		trace.WithTimestamp(txn.Start),
 		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithAttributes(
-			attribute.Int(history.AttrSchema, history.SchemaVersion),
-			attribute.String(history.AttrTxnID, txn.ID),
-			attribute.String(history.AttrTxnName, txn.Name),
-			attribute.String(history.AttrIsolation, txn.Isolation),
-			attribute.Int64Slice(history.AttrXids, xids),
-			attribute.String(history.AttrHistory, data),
-		))
+		trace.WithAttributes(attrs...))
 	span.End(trace.WithTimestamp(txn.Commit))
 }
 
@@ -94,11 +99,14 @@ func emitSpan(ctx context.Context, tracer trace.Tracer, txn *history.Txn) {
 //
 // Spans are sent in batches in the background. If the queue is full (the
 // collector is slow or down), new spans are dropped instead of slowing your
-// app. That can only hide an anomaly, never invent one. Call Shutdown when
-// your app stops, to send what is left.
+// app. That can only hide an anomaly, never invent one. Stats counts the
+// dropped spans and the ones the exporter failed to send, and Logger hears
+// when that starts and stops. Call Shutdown when your app stops, to send
+// what is left.
 type ExporterSink struct {
 	tp     *sdktrace.TracerProvider
 	tracer trace.Tracer
+	b      *batcher
 }
 
 // ExporterOptions configures an ExporterSink.
@@ -112,6 +120,15 @@ type ExporterOptions struct {
 	// BatchTimeout is the longest a span waits before it is sent.
 	// Default: 1s.
 	BatchTimeout time.Duration
+	// MaxBatchBytes starts a new batch before one grows past this many
+	// bytes of history, so a transaction that read many rows cannot make
+	// the collector refuse a whole request. A single larger span is sent on
+	// its own. Default: 4 MiB (the default request limit of an OTLP/gRPC
+	// receiver; OTLP/HTTP allows 20 MiB).
+	MaxBatchBytes int
+	// Logger hears when spans start and stop being dropped or failing to
+	// send. Default: none.
+	Logger *slog.Logger
 }
 
 // NewExporterSink sends isowatch.txn spans to exp (for example an OTLP gRPC
@@ -132,6 +149,11 @@ func NewExporterSink(exp sdktrace.SpanExporter, o ExporterOptions) *ExporterSink
 	if timeout <= 0 {
 		timeout = time.Second
 	}
+	maxBytes := o.MaxBatchBytes
+	if maxBytes <= 0 {
+		maxBytes = 4 << 20
+	}
+	b := newBatcher(exp, queue, 512, maxBytes, timeout, o.Logger)
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 		sdktrace.WithResource(res),
@@ -143,11 +165,9 @@ func NewExporterSink(exp sdktrace.SpanExporter, o ExporterOptions) *ExporterSink
 			AttributePerEventCountLimit: sdktrace.DefaultAttributePerEventCountLimit,
 			AttributePerLinkCountLimit:  sdktrace.DefaultAttributePerLinkCountLimit,
 		}),
-		sdktrace.WithBatcher(exp,
-			sdktrace.WithMaxQueueSize(queue),
-			sdktrace.WithBatchTimeout(timeout)),
+		sdktrace.WithSpanProcessor(b),
 	)
-	return &ExporterSink{tp: tp, tracer: tp.Tracer(scopeName)}
+	return &ExporterSink{tp: tp, tracer: tp.Tracer(scopeName), b: b}
 }
 
 // OTLPOptions configures NewOTLPSink.
@@ -213,6 +233,10 @@ func (s *ExporterSink) Emit(ctx context.Context, txn *history.Txn) { emitSpan(ct
 
 // ForceFlush sends every span that is waiting.
 func (s *ExporterSink) ForceFlush(ctx context.Context) error { return s.tp.ForceFlush(ctx) }
+
+// Stats counts what happened to the spans so far. Dropped and Failed are
+// transactions the collector never saw, so anomalies in them were missed.
+func (s *ExporterSink) Stats() ExporterStats { return s.b.stats() }
 
 // Shutdown sends every span that is waiting and stops the sink.
 func (s *ExporterSink) Shutdown(ctx context.Context) error { return s.tp.Shutdown(ctx) }

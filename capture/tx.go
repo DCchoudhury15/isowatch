@@ -37,6 +37,7 @@ type Tx struct {
 	queries  map[string]int
 	sps      []savepoint
 	done     bool
+	cut      bool // reads past Config.MaxReads were not recorded
 }
 
 // Option changes how one transaction is started.
@@ -92,6 +93,7 @@ func (m *Monitor) Begin(ctx context.Context, db TxStarter, opts pgx.TxOptions, o
 		txn: history.Txn{
 			ID:        newID(),
 			Name:      bo.name,
+			Source:    m.source,
 			Isolation: iso,
 			Start:     time.Now(),
 		},
@@ -322,6 +324,9 @@ func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte) {
 			if !ok || t.txn.Owns(x) {
 				continue // NULL from an outer join, or our own write
 			}
+			if t.full() {
+				continue
+			}
 			t.txn.Reads = append(t.txn.Reads, history.Read{
 				Table: g.Table.QualifiedName(), Key: key, Xmin: x, Stmt: stmt, Q: q,
 			})
@@ -374,10 +379,26 @@ func (t *Tx) recordAggregate(tbl *rewrite.Table, stmt, q int, raw []byte) {
 		if !ok || t.txn.Owns(x) {
 			continue
 		}
+		if t.full() {
+			return
+		}
 		t.txn.Reads = append(t.txn.Reads, history.Read{
 			Table: tbl.QualifiedName(), Key: key, Xmin: x, Stmt: stmt, Q: q,
 		})
 	}
+}
+
+// full reports whether the transaction already recorded Config.MaxReads
+// reads. The first time, it counts the transaction in Stats.ReadsCut.
+func (t *Tx) full() bool {
+	if t.m.maxReads < 0 || len(t.txn.Reads) < t.m.maxReads {
+		return false
+	}
+	if !t.cut {
+		t.cut = true
+		t.m.readsCut.Add(1)
+	}
+	return true
 }
 
 // decode reads "xmin, pk1, pk2..." text values.

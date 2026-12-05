@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -324,4 +326,158 @@ func TestOTLPSinkSendsToCollector(t *testing.T) {
 	if len(txn.Reads) != 1 || len(txn.Writes) != 1 || len(txn.Statements) != 2 {
 		t.Errorf("decoded %d reads, %d writes, %d statements, want 1, 1, 2", len(txn.Reads), len(txn.Writes), len(txn.Statements))
 	}
+}
+
+// The span carries the transaction's source, so the collector can keep
+// clusters apart.
+func TestSpanCarriesSource(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	txn := sinkTxn("src")
+	txn.Source = "7712774237395902507"
+	NewOTelSink(tp).Emit(context.Background(), txn)
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("want 1 span, got %d", len(spans))
+	}
+	for _, kv := range spans[0].Attributes {
+		if string(kv.Key) == history.AttrSource {
+			if kv.Value.AsString() != txn.Source {
+				t.Fatalf("source = %q, want %q", kv.Value.AsString(), txn.Source)
+			}
+			return
+		}
+	}
+	t.Fatalf("span has no %s attribute", history.AttrSource)
+}
+
+// Dropped spans are counted, so lost coverage can be seen. Every span ends
+// up sent, dropped or failed.
+func TestExporterSinkCountsDrops(t *testing.T) {
+	exp := &blockingExporter{release: make(chan struct{})}
+	sink := NewExporterSink(exp, ExporterOptions{MaxQueueSize: 4, BatchTimeout: time.Millisecond})
+	for i := range 100 {
+		sink.Emit(context.Background(), sinkTxn(fmt.Sprint("t", i)))
+	}
+	_ = exp.Shutdown(context.Background()) // the collector comes back
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sink.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st := sink.Stats()
+	if st.Dropped == 0 {
+		t.Fatalf("a queue of 4 with a stuck exporter must drop some of 100 spans, got %+v", st)
+	}
+	if st.Sent+st.Dropped+st.Failed != 100 || st.Queued != 0 {
+		t.Fatalf("every span must be sent, dropped or failed: %+v", st)
+	}
+}
+
+// failingExporter fails every export, like a collector that refuses them.
+type failingExporter struct{}
+
+func (failingExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
+	return errors.New("413 Request Entity Too Large")
+}
+func (failingExporter) Shutdown(context.Context) error { return nil }
+
+// Failed exports are counted and logged once, not once per batch.
+func TestExporterSinkCountsFailures(t *testing.T) {
+	var buf safeBuffer
+	sink := NewExporterSink(failingExporter{}, ExporterOptions{BatchTimeout: time.Hour, Logger: slog.New(slog.NewTextHandler(&buf, nil))})
+	for round := range 3 {
+		for i := range 5 {
+			sink.Emit(context.Background(), sinkTxn(fmt.Sprint("t", round, i)))
+		}
+		if err := sink.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := sink.Stats(); st.Failed != 15 || st.Sent != 0 {
+		t.Fatalf("want 15 failed and 0 sent, got %+v", st)
+	}
+	if n := strings.Count(buf.String(), "sending transactions failed"); n != 1 {
+		t.Fatalf("want the failure logged once, got %d times:\n%s", n, buf.String())
+	}
+	_ = sink.Shutdown(context.Background())
+}
+
+// sizeExporter records the spans of each batch.
+type sizeExporter struct {
+	mu      sync.Mutex
+	batches [][]int // history size of each span, per batch
+}
+
+func (e *sizeExporter) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
+	var b []int
+	for _, s := range spans {
+		b = append(b, size(s))
+	}
+	e.mu.Lock()
+	e.batches = append(e.batches, b)
+	e.mu.Unlock()
+	return nil
+}
+func (e *sizeExporter) Shutdown(context.Context) error { return nil }
+
+// A transaction that read thousands of rows is sent in its own batch, so
+// the collector's request limit does not take the small ones down with it.
+func TestExporterSinkKeepsBatchesUnderMaxBytes(t *testing.T) {
+	exp := &sizeExporter{}
+	const limit = 10_000
+	sink := NewExporterSink(exp, ExporterOptions{BatchTimeout: time.Hour, MaxBatchBytes: limit})
+	big := sinkTxn("big")
+	for i := range 2000 {
+		big.Reads = append(big.Reads, history.Read{Table: "accounts", Key: fmt.Sprint(i + 2), Xmin: 600, Stmt: 2})
+	}
+	for i := range 20 {
+		sink.Emit(context.Background(), sinkTxn(fmt.Sprint("small", i)))
+		if i == 10 {
+			sink.Emit(context.Background(), big)
+		}
+	}
+	if err := sink.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	spans, sawBig := 0, false
+	for _, b := range exp.batches {
+		total := 0
+		for _, n := range b {
+			total += n
+			spans++
+			if n > limit {
+				sawBig = true
+				if len(b) != 1 {
+					t.Fatalf("the big span must be alone in its batch, got a batch of %d", len(b))
+				}
+			}
+		}
+		if len(b) > 1 && total > limit {
+			t.Fatalf("a batch of %d spans has %d bytes, over the %d limit", len(b), total, limit)
+		}
+	}
+	if spans != 21 || !sawBig {
+		t.Fatalf("want 21 spans sent including the big one, got %d (big seen: %v)", spans, sawBig)
+	}
+}
+
+// safeBuffer is a bytes.Buffer that the logger may write from another
+// goroutine.
+type safeBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
