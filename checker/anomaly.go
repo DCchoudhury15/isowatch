@@ -107,19 +107,20 @@ func (a Anomaly) TraceIDs() []string {
 	return out
 }
 
-func (c *Checker) describe(cyc []Edge) Anomaly {
-	a := Anomaly{Edges: cyc}
-	for _, e := range cyc {
-		if n := c.nodes[e.From]; n != nil && len(n.txns) > 0 {
-			a.Txns = append(a.Txns, n.txns[0])
+func (c *Checker) describe(cyc []iedge) Anomaly {
+	a := Anomaly{Edges: make([]Edge, len(cyc))}
+	for i, e := range cyc {
+		a.Edges[i] = c.edge(e)
+		if n := c.nodeAt(e.from); len(n.txns) > 0 {
+			a.Txns = append(a.Txns, c.txnAt(n.txns[0]).t)
 		}
 	}
 
 	rw := 0
 	allWW := true
 	sameRow := true
-	first := cyc[0].Version
-	for _, e := range cyc {
+	first := a.Edges[0].Version
+	for _, e := range a.Edges {
 		if e.Kind == RW {
 			rw++
 		}
@@ -171,62 +172,58 @@ func (c *Checker) describe(cyc []Edge) Anomaly {
 
 // stepsFor explains one edge: what its two transactions did to the version
 // that links them.
-func (c *Checker) stepsFor(e Edge) []Step {
-	v := e.Version
+func (c *Checker) stepsFor(e iedge) []Step {
 	var fromAct, toAct string
-	switch e.Kind {
-	case WR:
+	switch e.kind {
+	case kWR:
 		fromAct, toAct = "wrote", "read"
-	case WW:
+	case kWW:
 		fromAct, toAct = "wrote", "replaced"
-	case RW:
+	case kRW:
 		fromAct, toAct = "read", "replaced"
 	}
-	return []Step{c.step(e.From, v, e.vk, fromAct), c.step(e.To, v, e.vk, toAct)}
+	return []Step{c.step(e.from, e.vk, fromAct), c.step(e.to, e.vk, toAct)}
 }
 
-// step finds which transaction in a node did the action on v, and its SQL.
-// vk is the index key of v, which also names its source: a node of a
-// request that used two clusters can hold the same version on both.
-func (c *Checker) step(nodeID string, v history.Version, vk verKey, action string) Step {
+// step finds which transaction in a node did the action on version k, and
+// its SQL. k also names the source: a node of a request that used two
+// clusters can hold the same table, key and xmin on both.
+func (c *Checker) step(ni int32, k vid, action string) Step {
+	v := c.version(k)
 	st := Step{Action: action, Table: v.Table, Key: v.Key, Xmin: v.Xmin}
-	n := c.nodes[nodeID]
-	if n == nil {
-		return st
+	n := c.nodeAt(ni)
+	fill := func(t *history.Txn, q int32) {
+		st.Txn, st.Trace, st.Name, st.SQL = t.ID, t.TraceID, t.Name, t.Statement(int(q))
 	}
-	fill := func(t *history.Txn, q int) {
-		st.Txn, st.Trace, st.Name, st.SQL = t.ID, t.TraceID, t.Name, t.Statement(q)
-	}
-	for _, t := range n.txns {
-		if vk != (verKey{}) && vkey(t.Source, v) != vk {
-			continue
-		}
+	for _, ti := range n.txns {
+		tr := c.txnAt(ti)
 		switch action {
 		case "read":
-			for _, r := range t.Reads {
-				if r.Version() == v {
-					fill(t, r.Q)
+			for _, r := range tr.reads {
+				if mkvid(r.row, r.xmin) == k {
+					fill(tr.t, r.q)
 					return st
 				}
 			}
 		case "wrote":
-			for _, w := range t.Writes {
-				if cv, ok := w.Created(); ok && cv == v {
-					fill(t, w.Q)
+			for _, w := range tr.writes {
+				if cv, ok := w.created(); ok && cv == k {
+					fill(tr.t, w.q)
 					return st
 				}
 			}
 		case "replaced":
-			for _, w := range t.Writes {
-				if rv, ok := w.Replaced(); ok && rv == v {
-					fill(t, w.Q)
+			for _, w := range tr.writes {
+				if rv, ok := w.replaced(); ok && rv == k {
+					fill(tr.t, w.q)
 					return st
 				}
 			}
 		}
 	}
 	if len(n.txns) > 0 {
-		st.Txn, st.Trace, st.Name = n.txns[0].ID, n.txns[0].TraceID, n.txns[0].Name
+		t := c.txnAt(n.txns[0]).t
+		st.Txn, st.Trace, st.Name = t.ID, t.TraceID, t.Name
 	}
 	return st
 }
@@ -291,94 +288,114 @@ func forbids(iso string, k Kind) bool {
 	return false
 }
 
-// baseRead returns the last read of the replaced row made before write w,
-// or nil if the transaction never read that row first (a blind write).
-func baseRead(t *history.Txn, w *history.Write, row history.Version) *history.Read {
-	var seen *history.Read
-	for i := range t.Reads {
-		r := &t.Reads[i]
-		if r.Table == row.Table && r.Key == row.Key && r.Stmt < w.Stmt && !t.Owns(r.Xmin) {
-			if seen == nil || r.Stmt > seen.Stmt {
-				seen = r
-			}
-		}
-	}
-	return seen
-}
-
-// basedOn is baseRead for a write by transaction t in node n. In ByTrace
-// mode a request can read a row in one transaction and write it in a later
-// one (for example two statements run outside a transaction). When t did
-// not read the row itself, the last read of the row by a transaction of the
-// same request, on the same cluster, that committed before t started counts
-// as the base. A read
-// that may have overlapped t is not used: missing a base read can only make
-// counts smaller, never invent an anomaly.
-func (c *Checker) basedOn(n *node, t *history.Txn, w *history.Write, row history.Version) *history.Read {
-	if r := baseRead(t, w, row); r != nil || n == nil || c.opts.GroupBy != ByTrace || len(n.txns) < 2 {
-		return r
-	}
-	var best *history.Read
-	var bestAt time.Time
-	for _, o := range n.txns {
-		if o == t || o.Source != t.Source || o.Commit.IsZero() || o.Commit.After(t.Start) {
-			continue
-		}
-		for i := range o.Reads {
-			r := &o.Reads[i]
-			if r.Table != row.Table || r.Key != row.Key {
-				continue
-			}
-			if best == nil || o.Commit.After(bestAt) || (o.Commit.Equal(bestAt) && r.Stmt > best.Stmt) {
-				best, bestAt = r, o.Commit
+// baseRead returns the last read of the replaced row made before write w
+// of transaction tr, or -1 if the transaction never read that row first (a
+// blind write).
+func baseRead(tr *txnRec, w cwrite) int {
+	best := -1
+	for i, r := range tr.reads {
+		if r.row == w.oldRow && r.stmt < w.stmt && !tr.t.Owns(r.xmin) {
+			if best < 0 || r.stmt > tr.reads[best].stmt {
+				best = i
 			}
 		}
 	}
 	return best
 }
 
-// skippedRange returns the versions a write replaced without seeing: every
-// version after the one it read, up to and including the one it replaced.
-// It returns nil when the write was up to date or blind.
-func (c *Checker) skippedRange(n *node, t *history.Txn, w *history.Write) []history.Version {
-	replaced, ok := w.Replaced()
-	if !ok || t.Owns(replaced.Xmin) {
-		return nil
+// basedOn returns the read a write was based on, or a zero rref.
+//
+// It is baseRead, and in ByTrace mode a request can read a row in one
+// transaction and write it in a later one (for example two statements run
+// outside a transaction). When the transaction did not read the row
+// itself, the last read of the row by a transaction of the same request,
+// on the same cluster, that committed before it started counts as the
+// base. A read that may have overlapped it is not used: missing a base
+// read can only make counts smaller, never invent an anomaly.
+func (c *Checker) basedOn(ref wref) rref {
+	tr := c.txnAt(ref.txn)
+	w := tr.writes[ref.w]
+	if r := baseRead(tr, w); r >= 0 {
+		return rref{ref.txn, int32(r)}
 	}
-	seen := c.basedOn(n, t, w, replaced)
-	if seen == nil || seen.Xmin == replaced.Xmin {
-		return nil
+	if c.opts.GroupBy != ByTrace {
+		return rref{}
 	}
-	var out []history.Version
-	cur := replaced
-	for steps := 0; steps < 100000 && cur.Xmin != seen.Xmin; steps++ {
-		out = append(out, cur)
-		ref, ok := c.writerOf(vkey(t.Source, cur))
+	n := c.nodeAt(tr.node)
+	if len(n.txns) < 2 {
+		return rref{}
+	}
+	var best rref
+	var bestAt time.Time
+	var bestStmt int32
+	for _, oi := range n.txns {
+		o := c.txnAt(oi)
+		if o.t == tr.t || o.src != tr.src || o.t.Commit.IsZero() || o.t.Commit.After(tr.t.Start) {
+			continue
+		}
+		for i, r := range o.reads {
+			if r.row != w.oldRow {
+				continue
+			}
+			if best.txn == 0 || o.t.Commit.After(bestAt) || (o.t.Commit.Equal(bestAt) && r.stmt > bestStmt) {
+				best, bestAt, bestStmt = rref{oi, int32(i)}, o.t.Commit, r.stmt
+			}
+		}
+	}
+	return best
+}
+
+// readVersion returns the version a read saw.
+func (c *Checker) readVersion(b rref) vid {
+	r := c.txnAt(b.txn).reads[b.r]
+	return mkvid(r.row, r.xmin)
+}
+
+// skippedRange appends to dst the versions a write replaced without
+// seeing: every version after the one it read, up to and including the
+// one it replaced. It appends nothing when the write was up to date or
+// blind.
+func (c *Checker) skippedRange(ref wref, dst []vid) []vid {
+	tr := c.txnAt(ref.txn)
+	w := tr.writes[ref.w]
+	if w.oldXmin == 0 || tr.t.Owns(w.oldXmin) {
+		return dst
+	}
+	b := c.basedOn(ref)
+	if b.txn == 0 {
+		return dst
+	}
+	seen := c.txnAt(b.txn).reads[b.r].xmin
+	if seen == w.oldXmin {
+		return dst
+	}
+	cur := mkvid(w.oldRow, w.oldXmin)
+	for steps := 0; steps < 100000 && cur.xmin() != seen; steps++ {
+		dst = append(dst, cur)
+		prev, ok := c.writerOf(cur)
 		if !ok {
 			break // older history was evicted or never captured
 		}
-		prev, ok := ref.write.Replaced()
-		if !ok {
+		pw := c.txnAt(prev.txn).writes[prev.w]
+		if pw.oldXmin == 0 {
 			break
 		}
-		cur = prev
+		cur = mkvid(pw.oldRow, pw.oldXmin)
 	}
-	return out
+	return dst
 }
 
 // skippedIn finds the stale writer in a lost update cycle and returns how
 // many versions it skipped.
-func (c *Checker) skippedIn(cyc []Edge) int {
+func (c *Checker) skippedIn(cyc []iedge) int {
 	best := 0
+	var buf []vid
 	for _, e := range cyc {
-		n := c.nodes[e.From]
-		if n == nil {
-			continue
-		}
-		for _, t := range n.txns {
-			for i := range t.Writes {
-				if k := len(c.skippedRange(n, t, &t.Writes[i])); k > best {
-					best = k
+		for _, ti := range c.nodeAt(e.from).txns {
+			for i := range c.txnAt(ti).writes {
+				buf = c.skippedRange(wref{ti, int32(i)}, buf[:0])
+				if len(buf) > best {
+					best = len(buf)
 				}
 			}
 		}

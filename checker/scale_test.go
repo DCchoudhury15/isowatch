@@ -51,9 +51,10 @@ func TestOwnWritesAreOnTheSameSourceOnly(t *testing.T) {
 	if s := c.Stats(); s.Edges != 1 {
 		t.Fatalf("want 1 edge (W wrote what B read), got %d", s.Edges)
 	}
-	n := c.nodes["trace:req"]
-	if n.owns("b", 500) || !n.owns("a", 500) {
-		t.Fatalf("owns must look at the source: owns(b,500)=%v owns(a,500)=%v", n.owns("b", 500), n.owns("a", 500))
+	ni := c.nodeIDs["trace:req"]
+	srcB, srcA := c.names.id("b"), c.names.id("a")
+	if c.owns(ni, srcB, 500) || !c.owns(ni, srcA, 500) {
+		t.Fatalf("owns must look at the source: owns(b,500)=%v owns(a,500)=%v", c.owns(ni, srcB, 500), c.owns(ni, srcA, 500))
 	}
 }
 
@@ -153,9 +154,8 @@ func TestByTraceBaseReadIsOnTheSameSource(t *testing.T) {
 	w.Source, w.TraceID, w.Start, w.Commit = "b", "req", at(3), at(4)
 	c.Add(r)
 	c.Add(w)
-	n := c.nodes["trace:req"]
-	if got := c.basedOn(n, w, &w.Writes[0], history.Version{Table: "t", Key: "2", Xmin: 107}); got != nil {
-		t.Fatalf("a read on cluster a must not be the base of a write on cluster b, got %+v", got)
+	if got := c.basedOn(wref{slotOf(c, w), 0}); got.txn != 0 {
+		t.Fatalf("a read on cluster a must not be the base of a write on cluster b, got %+v", c.txnAt(got.txn).t)
 	}
 }
 
@@ -173,7 +173,7 @@ func TestByTraceLongRequestKeepsOnlyTheWindow(t *testing.T) {
 			c.Evict(at(i))
 		}
 	}
-	n := c.nodes["trace:worker"]
+	n := c.node("trace:worker")
 	if n == nil {
 		t.Fatal("the running request must keep its node")
 	}
@@ -181,13 +181,13 @@ func TestByTraceLongRequestKeepsOnlyTheWindow(t *testing.T) {
 		t.Fatalf("want about one minute of transactions in the node, got %d", len(n.txns))
 	}
 	writers := 0
-	for _, v := range c.vers {
-		if v.writer.node != "" {
+	for _, vi := range c.vers {
+		if c.verAt(vi).writer.txn != 0 {
 			writers++
 		}
 	}
-	if writers > 70 || n.versions.len() > 3*70 {
-		t.Fatalf("old versions must be forgotten: %d writers, %d versions", writers, n.versions.len())
+	if writers > 70 || len(n.vers) > 3*70 {
+		t.Fatalf("old versions must be forgotten: %d writers, %d versions", writers, len(n.vers))
 	}
 
 	// A race with the newest job is found.
@@ -214,14 +214,14 @@ func TestEvictHandlesCommitsOutOfOrder(t *testing.T) {
 	if n := c.Evict(at(10).Add(time.Minute + time.Second)); n != 1 {
 		t.Fatalf("want 1 evicted, got %d", n)
 	}
-	if c.nodes["early"] != nil || c.nodes["late"] == nil {
+	if c.node("early") != nil || c.node("late") == nil {
 		t.Fatal("only the early transaction should be gone")
 	}
-	if n := c.Evict(at(100).Add(time.Minute + time.Second)); n != 1 || len(c.nodes) != 0 {
-		t.Fatalf("want the late one gone too, evicted %d, live %d", n, len(c.nodes))
+	if n := c.Evict(at(100).Add(time.Minute + time.Second)); n != 1 || len(c.nodeIDs) != 0 {
+		t.Fatalf("want the late one gone too, evicted %d, live %d", n, len(c.nodeIDs))
 	}
-	if len(c.vers) != 0 || len(c.lost.rows) != 0 {
-		t.Fatalf("indexes must be empty: %d versions, %d rows", len(c.vers), len(c.lost.rows))
+	if len(c.vers) != 0 || len(c.rowIDs) != 0 {
+		t.Fatalf("indexes must be empty: %d versions, %d rows", len(c.vers), len(c.rowIDs))
 	}
 }
 
@@ -257,54 +257,63 @@ func TestLostWritesOnlyRecountsChangedRows(t *testing.T) {
 	}
 }
 
+// slotOf returns the position of a transaction in the checker, or 0.
+func slotOf(c *Checker, t *history.Txn) int32 {
+	for i := int32(1); i < c.txns.n; i++ {
+		if c.txnAt(i).t == t {
+			return i
+		}
+	}
+	return 0
+}
+
 // lostWritesFullScan is the plain way to count lost writes: look at every
 // write in the window. The incremental count must always equal it.
 func lostWritesFullScan(c *Checker) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	skipped := map[verKey]bool{}
-	var starts []sourced
-	for _, n := range c.nodes {
-		for _, t := range n.txns {
-			for i := range t.Writes {
-				w := &t.Writes[i]
-				for _, v := range c.skippedRange(n, t, w) {
-					skipped[vkey(t.Source, v)] = true
+	skipped := map[vid]bool{}
+	var starts []vid
+	for ti := int32(1); ti < c.txns.n; ti++ {
+		tr := c.txnAt(ti)
+		if tr.t == nil {
+			continue
+		}
+		for i, w := range tr.writes {
+			ref := wref{ti, int32(i)}
+			for _, k := range c.skippedRange(ref, nil) {
+				skipped[k] = true
+			}
+			if k, ok := w.created(); ok {
+				if !c.replaced(k) {
+					starts = append(starts, k)
 				}
-				if created, ok := w.Created(); ok {
-					if !c.replaced(vkey(t.Source, created)) {
-						starts = append(starts, sourced{t.Source, created})
-					}
-				} else if old, ok := w.Replaced(); ok {
-					if r := c.basedOn(n, t, w, old); r != nil {
-						starts = append(starts, sourced{t.Source, r.Version()})
-					}
+			} else if w.oldXmin != 0 {
+				if b := c.basedOn(ref); b.txn != 0 {
+					starts = append(starts, c.readVersion(b))
 				}
 			}
 		}
 	}
-	survived := map[verKey]bool{}
-	for _, s := range starts {
-		cur := s.v
+	survived := map[vid]bool{}
+	for _, cur := range starts {
 		for steps := 0; steps < 100000; steps++ {
-			k := vkey(s.src, cur)
-			if survived[k] {
+			if survived[cur] {
 				break
 			}
-			survived[k] = true
-			ref, ok := c.writerOf(k)
+			survived[cur] = true
+			ref, ok := c.writerOf(cur)
 			if !ok {
 				break
 			}
-			old, ok := ref.write.Replaced()
-			if !ok {
+			if c.txnAt(ref.txn).writes[ref.w].oldXmin == 0 {
 				break
 			}
-			r := c.basedOn(c.nodes[ref.node], ref.txn, ref.write, old)
-			if r == nil {
+			b := c.basedOn(ref)
+			if b.txn == 0 {
 				break
 			}
-			cur = r.Version()
+			cur = c.readVersion(b)
 		}
 	}
 	lost := 0
@@ -424,9 +433,9 @@ func TestLostWritesIncrementalMatchesFullScan(t *testing.T) {
 	}
 }
 
-func TestSmallMapMatchesMap(t *testing.T) {
+func TestListMapMatchesMap(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
-	var s smallMap[int, int]
+	var s listMap[int, int]
 	ref := map[int]int{}
 	for i := 0; i < 5000; i++ {
 		k := rng.Intn(40)
@@ -438,7 +447,7 @@ func TestSmallMapMatchesMap(t *testing.T) {
 			s.del(k)
 			delete(ref, k)
 		}
-		if s.len() != len(ref) {
+		if s.len() != len(ref) || len(s.vals) != len(ref) {
 			t.Fatalf("step %d: len %d, want %d", i, s.len(), len(ref))
 		}
 		for rk, rv := range ref {
@@ -446,15 +455,16 @@ func TestSmallMapMatchesMap(t *testing.T) {
 				t.Fatalf("step %d: get(%d) = %d %v, want %d", i, rk, v, ok, rv)
 			}
 		}
-		seen := 0
-		s.each(func(k, v int) {
-			seen++
-			if ref[k] != v {
-				t.Fatalf("step %d: each gave %d=%d, want %d", i, k, v, ref[k])
+		for j, k := range s.keys {
+			if ref[k] != s.vals[j] {
+				t.Fatalf("step %d: entry %d=%d, want %d", i, k, s.vals[j], ref[k])
 			}
-		})
-		if seen != len(ref) {
-			t.Fatalf("step %d: each saw %d entries, want %d", i, seen, len(ref))
+			if s.pos != nil && s.pos[k] != int32(j) {
+				t.Fatalf("step %d: index says %d is at %d, it is at %d", i, k, s.pos[k], j)
+			}
+		}
+		if s.pos != nil && len(s.pos) != len(ref) {
+			t.Fatalf("step %d: index has %d entries, want %d", i, len(s.pos), len(ref))
 		}
 	}
 }
