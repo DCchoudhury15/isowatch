@@ -1,31 +1,34 @@
 package checker
 
 import (
-	"strings"
 	"time"
 
 	"github.com/DCchoudhury15/isowatch/history"
 )
 
-// vkey is the index key of a row version. It starts with the source, so
-// versions from two PostgreSQL clusters never match, even with the same
-// table, key and xmin.
-func vkey(src string, v history.Version) string {
-	return src + "\x00" + v.String()
+// verKey names one row version on one cluster. It is the key of every
+// index. Its strings are the ones in the transaction, so making a key
+// allocates nothing. The source is part of it, so versions from two
+// PostgreSQL clusters never match, even with the same table, key and xmin.
+type verKey struct {
+	src, table, key string
+	xmin            uint32
 }
 
-// rowKey is the index key of a row: vkey without the xmin.
-func rowKey(src, table, key string) string {
-	return src + "\x00" + table + "\x00" + key
+func vkey(src string, v history.Version) verKey {
+	return verKey{src: src, table: v.Table, key: v.Key, xmin: v.Xmin}
 }
 
-// rowOfVkey returns the row part of a vkey.
-func rowOfVkey(k string) string {
-	if i := strings.LastIndexByte(k, 0); i >= 0 {
-		return k[:i]
-	}
-	return k
+func (k verKey) version() history.Version {
+	return history.Version{Table: k.table, Key: k.key, Xmin: k.xmin}
 }
+
+// rowID names one row on one cluster: a verKey without the xmin.
+type rowID struct {
+	src, table, key string
+}
+
+func (k verKey) row() rowID { return rowID{k.src, k.table, k.key} }
 
 // smallMax is how many entries a smallMap keeps in its slices before it
 // moves them into a map.
@@ -95,6 +98,18 @@ func (s *smallMap[K, V]) del(k K) {
 			return
 		}
 	}
+}
+
+// keyList returns the keys, so s may be changed while going through them.
+func (s *smallMap[K, V]) keyList() []K {
+	if s.m == nil {
+		return append([]K(nil), s.keys...)
+	}
+	out := make([]K, 0, len(s.m))
+	for k := range s.m {
+		out = append(out, k)
+	}
+	return out
 }
 
 func (s *smallMap[K, V]) len() int {

@@ -180,8 +180,14 @@ func TestByTraceLongRequestKeepsOnlyTheWindow(t *testing.T) {
 	if len(n.txns) > 70 {
 		t.Fatalf("want about one minute of transactions in the node, got %d", len(n.txns))
 	}
-	if len(c.writer) > 70 || len(n.versions) > 3*70 {
-		t.Fatalf("old versions must be forgotten: %d writers, %d versions", len(c.writer), len(n.versions))
+	writers := 0
+	for _, v := range c.vers {
+		if v.writer.node != "" {
+			writers++
+		}
+	}
+	if writers > 70 || n.versions.len() > 3*70 {
+		t.Fatalf("old versions must be forgotten: %d writers, %d versions", writers, n.versions.len())
 	}
 
 	// A race with the newest job is found.
@@ -214,8 +220,8 @@ func TestEvictHandlesCommitsOutOfOrder(t *testing.T) {
 	if n := c.Evict(at(100).Add(time.Minute + time.Second)); n != 1 || len(c.nodes) != 0 {
 		t.Fatalf("want the late one gone too, evicted %d, live %d", n, len(c.nodes))
 	}
-	if len(c.readers) != 0 || len(c.lost.rows) != 0 {
-		t.Fatalf("indexes must be empty: %d readers, %d rows", len(c.readers), len(c.lost.rows))
+	if len(c.vers) != 0 || len(c.lost.rows) != 0 {
+		t.Fatalf("indexes must be empty: %d versions, %d rows", len(c.vers), len(c.lost.rows))
 	}
 }
 
@@ -256,7 +262,7 @@ func TestLostWritesOnlyRecountsChangedRows(t *testing.T) {
 func lostWritesFullScan(c *Checker) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	skipped := map[string]bool{}
+	skipped := map[verKey]bool{}
 	var starts []sourced
 	for _, n := range c.nodes {
 		for _, t := range n.txns {
@@ -266,7 +272,7 @@ func lostWritesFullScan(c *Checker) int {
 					skipped[vkey(t.Source, v)] = true
 				}
 				if created, ok := w.Created(); ok {
-					if _, replaced := c.overwriter[vkey(t.Source, created)]; !replaced {
+					if !c.replaced(vkey(t.Source, created)) {
 						starts = append(starts, sourced{t.Source, created})
 					}
 				} else if old, ok := w.Replaced(); ok {
@@ -277,7 +283,7 @@ func lostWritesFullScan(c *Checker) int {
 			}
 		}
 	}
-	survived := map[string]bool{}
+	survived := map[verKey]bool{}
 	for _, s := range starts {
 		cur := s.v
 		for steps := 0; steps < 100000; steps++ {
@@ -286,7 +292,7 @@ func lostWritesFullScan(c *Checker) int {
 				break
 			}
 			survived[k] = true
-			ref, ok := c.writer[k]
+			ref, ok := c.writerOf(k)
 			if !ok {
 				break
 			}

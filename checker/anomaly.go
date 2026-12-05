@@ -188,7 +188,7 @@ func (c *Checker) stepsFor(e Edge) []Step {
 // step finds which transaction in a node did the action on v, and its SQL.
 // vk is the index key of v, which also names its source: a node of a
 // request that used two clusters can hold the same version on both.
-func (c *Checker) step(nodeID string, v history.Version, vk, action string) Step {
+func (c *Checker) step(nodeID string, v history.Version, vk verKey, action string) Step {
 	st := Step{Action: action, Table: v.Table, Key: v.Key, Xmin: v.Xmin}
 	n := c.nodes[nodeID]
 	if n == nil {
@@ -198,7 +198,7 @@ func (c *Checker) step(nodeID string, v history.Version, vk, action string) Step
 		st.Txn, st.Trace, st.Name, st.SQL = t.ID, t.TraceID, t.Name, t.Statement(q)
 	}
 	for _, t := range n.txns {
-		if vk != "" && vkey(t.Source, v) != vk {
+		if vk != (verKey{}) && vkey(t.Source, v) != vk {
 			continue
 		}
 		switch action {
@@ -353,7 +353,7 @@ func (c *Checker) skippedRange(n *node, t *history.Txn, w *history.Write) []hist
 	cur := replaced
 	for steps := 0; steps < 100000 && cur.Xmin != seen.Xmin; steps++ {
 		out = append(out, cur)
-		ref, ok := c.writer[vkey(t.Source, cur)]
+		ref, ok := c.writerOf(vkey(t.Source, cur))
 		if !ok {
 			break // older history was evicted or never captured
 		}

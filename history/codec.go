@@ -3,6 +3,7 @@ package history
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Span and attribute names used when a transaction travels as an
@@ -28,14 +29,21 @@ type payload struct {
 	Statements []string `json:"q,omitempty"`
 }
 
-// EncodeHistory returns the JSON for the reads, writes and statements.
+// EncodeHistory returns the JSON for the reads, writes and statements. The
+// bytes are the same as encoding/json gives for payload; see fastcodec.go.
 func EncodeHistory(t *Txn) (string, error) {
-	b, err := json.Marshal(payload{Reads: t.Reads, Writes: t.Writes, Statements: t.Statements})
-	return string(b), err
+	var b strings.Builder
+	b.Grow(historySize(t))
+	writeHistory(&b, t)
+	return b.String(), nil
 }
 
 // DecodeHistory fills the reads, writes and statements of t from JSON.
+// Strings in t may share memory with s.
 func DecodeHistory(s string, t *Txn) error {
+	if decodeFast(s, t) {
+		return nil
+	}
 	var p payload
 	if err := json.Unmarshal([]byte(s), &p); err != nil {
 		return fmt.Errorf("isowatch: bad %s attribute: %w", AttrHistory, err)

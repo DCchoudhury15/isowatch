@@ -85,22 +85,74 @@ type Edge struct {
 	Kind    EdgeKind        `json:"kind"`
 	Version history.Version `json:"version"` // the row version that links them
 
-	vk string // index key of Version, with the source
+	vk verKey // Version, with the source
 }
 
+// kinds lists the edge kinds in the order bestEdge prefers them. An
+// edgeSet keeps one edge of each kind at the same index.
+var kinds = [3]EdgeKind{WW, WR, RW}
+
+func kindIndex(k EdgeKind) int {
+	switch k {
+	case WW:
+		return 0
+	case WR:
+		return 1
+	}
+	return 2
+}
+
+// edgeSet holds the edges from one node to another, at most one per kind.
+// From, To and Kind are known from where it is kept, so only the version
+// of each edge is stored.
+type edgeSet struct {
+	has [3]bool
+	vk  [3]verKey
+}
+
+// edge returns the edge of kind index i.
+func (s *edgeSet) edge(from, to string, i int) Edge {
+	return Edge{From: from, To: to, Kind: kinds[i], Version: s.vk[i].version(), vk: s.vk[i]}
+}
+
+// best picks one edge between two nodes. It prefers ww, then wr, then rw,
+// so a cycle is labelled with the most specific anomaly.
+func (s *edgeSet) best(from, to string) Edge {
+	for i := range kinds {
+		if s.has[i] {
+			return s.edge(from, to, i)
+		}
+	}
+	return Edge{}
+}
+
+func (s *edgeSet) empty() bool { return !s.has[0] && !s.has[1] && !s.has[2] }
+
 type writeRef struct {
-	node  string
+	node  string // "" when there is none
 	txn   *history.Txn
 	write *history.Write
+}
+
+// verInfo is what the checker knows about one row version: who created it,
+// who replaced it first, and who read it.
+type verInfo struct {
+	writer     writeRef
+	overwriter writeRef
+	readers    smallMap[string, struct{}]
+}
+
+func (v *verInfo) unused() bool {
+	return v.writer.node == "" && v.overwriter.node == "" && v.readers.len() == 0
 }
 
 type node struct {
 	id         string
 	txns       []*history.Txn
-	xids       map[xidKey]int               // xids of all txns, only once there are two or more
-	out        map[string]map[EdgeKind]Edge // to -> kind -> edge
-	in         map[string]bool              // nodes with an edge into this one
-	versions   map[string]bool              // version keys this node is indexed under
+	xids       map[xidKey]int             // xids of all txns, only once there are two or more
+	out        smallMap[string, *edgeSet] // to -> edges
+	in         smallMap[string, struct{}] // nodes with an edge into this one
+	versions   smallMap[verKey, struct{}] // versions this node is indexed under
 	lastCommit time.Time
 }
 
@@ -133,9 +185,7 @@ type Checker struct {
 
 	mu         sync.Mutex
 	nodes      map[string]*node
-	writer     map[string]writeRef                    // version -> who wrote it
-	overwriter map[string]writeRef                    // version -> who replaced it
-	readers    map[string]*smallMap[string, struct{}] // version -> nodes that read it
+	vers       map[verKey]*verInfo
 	reported   map[string]time.Time
 	expiry     timeHeap[expiring] // one entry per transaction, by commit time
 	reportedAt timeHeap[string]   // one entry per reported cycle
@@ -156,13 +206,11 @@ func New(opts Options) *Checker {
 		opts.MaxVisit = 10000
 	}
 	return &Checker{
-		opts:       opts,
-		nodes:      map[string]*node{},
-		writer:     map[string]writeRef{},
-		overwriter: map[string]writeRef{},
-		readers:    map[string]*smallMap[string, struct{}]{},
-		reported:   map[string]time.Time{},
-		lost:       newLostIndex(),
+		opts:     opts,
+		nodes:    map[string]*node{},
+		vers:     map[verKey]*verInfo{},
+		reported: map[string]time.Time{},
+		lost:     newLostIndex(),
 	}
 }
 
@@ -180,6 +228,30 @@ func (c *Checker) nodeID(t *history.Txn) string {
 		return "trace:" + t.TraceID
 	}
 	return t.ID
+}
+
+// ver returns the record of a version, creating it if needed.
+func (c *Checker) ver(k verKey) *verInfo {
+	v := c.vers[k]
+	if v == nil {
+		v = &verInfo{}
+		c.vers[k] = v
+	}
+	return v
+}
+
+// writerOf returns who created a version, if that is known.
+func (c *Checker) writerOf(k verKey) (writeRef, bool) {
+	if v := c.vers[k]; v != nil && v.writer.node != "" {
+		return v.writer, true
+	}
+	return writeRef{}, false
+}
+
+// replaced reports whether someone replaced a version.
+func (c *Checker) replaced(k verKey) bool {
+	v := c.vers[k]
+	return v != nil && v.overwriter.node != ""
 }
 
 // add puts a transaction into the node.
@@ -230,12 +302,7 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 	id := c.nodeID(t)
 	n := c.nodes[id]
 	if n == nil {
-		n = &node{
-			id:       id,
-			out:      map[string]map[EdgeKind]Edge{},
-			in:       map[string]bool{},
-			versions: map[string]bool{},
-		}
+		n = &node{id: id}
 		c.nodes[id] = n
 	}
 	n.add(t)
@@ -252,20 +319,19 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 			continue
 		}
 		k := vkey(src, v)
-		if _, exists := c.writer[k]; !exists {
-			c.writer[k] = writeRef{node: id, txn: t, write: w}
-			n.versions[k] = true
+		vi := c.ver(k)
+		if vi.writer.node == "" {
+			vi.writer = writeRef{node: id, txn: t, write: w}
+			n.versions.put(k, struct{}{})
 		}
-		if o, ok := c.overwriter[k]; ok && o.node != id {
-			c.addEdge(id, o.node, WW, v, k)
+		if o := vi.overwriter.node; o != "" && o != id {
+			c.addEdge(id, o, WW, k)
 		}
-		if rs := c.readers[k]; rs != nil {
-			rs.each(func(rd string, _ struct{}) {
-				if rd != id {
-					c.addEdge(id, rd, WR, v, k)
-				}
-			})
-		}
+		vi.readers.each(func(rd string, _ struct{}) {
+			if rd != id {
+				c.addEdge(id, rd, WR, k)
+			}
+		})
 	}
 
 	// 2. Reads: who wrote what we read (wr), and who replaced it (rw).
@@ -273,22 +339,17 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 		if n.owns(src, r.Xmin) {
 			continue // reading our own write is not a dependency
 		}
-		v := r.Version()
-		k := vkey(src, v)
-		if w, ok := c.writer[k]; ok && w.node != id {
-			c.addEdge(w.node, id, WR, v, k)
+		k := verKey{src: src, table: r.Table, key: r.Key, xmin: r.Xmin}
+		vi := c.ver(k)
+		if w := vi.writer.node; w != "" && w != id {
+			c.addEdge(w, id, WR, k)
 		}
-		rs := c.readers[k]
-		if rs == nil {
-			rs = &smallMap[string, struct{}]{}
-			c.readers[k] = rs
+		if _, ok := vi.readers.get(id); !ok {
+			vi.readers.put(id, struct{}{})
+			n.versions.put(k, struct{}{})
 		}
-		if _, ok := rs.get(id); !ok {
-			rs.put(id, struct{}{})
-			n.versions[k] = true
-		}
-		if o, ok := c.overwriter[k]; ok && o.node != id {
-			c.addEdge(id, o.node, RW, v, k)
+		if o := vi.overwriter.node; o != "" && o != id {
+			c.addEdge(id, o, RW, k)
 		}
 	}
 
@@ -306,20 +367,19 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 			continue
 		}
 		k := vkey(src, v)
-		if _, exists := c.overwriter[k]; !exists {
-			c.overwriter[k] = writeRef{node: id, txn: t, write: w}
-			n.versions[k] = true
+		vi := c.ver(k)
+		if vi.overwriter.node == "" {
+			vi.overwriter = writeRef{node: id, txn: t, write: w}
+			n.versions.put(k, struct{}{})
 		}
-		if wr, ok := c.writer[k]; ok && wr.node != id {
-			c.addEdge(wr.node, id, WW, v, k)
+		if wr := vi.writer.node; wr != "" && wr != id {
+			c.addEdge(wr, id, WW, k)
 		}
-		if rs := c.readers[k]; rs != nil {
-			rs.each(func(rd string, _ struct{}) {
-				if rd != id {
-					c.addEdge(rd, id, RW, v, k)
-				}
-			})
-		}
+		vi.readers.each(func(rd string, _ struct{}) {
+			if rd != id {
+				c.addEdge(rd, id, RW, k)
+			}
+		})
 	}
 	c.lost.add(c, n, t)
 
@@ -386,7 +446,7 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-func (c *Checker) addEdge(from, to string, kind EdgeKind, v history.Version, vk string) {
+func (c *Checker) addEdge(from, to string, kind EdgeKind, k verKey) {
 	if from == to {
 		return
 	}
@@ -394,28 +454,27 @@ func (c *Checker) addEdge(from, to string, kind EdgeKind, v history.Version, vk 
 	if fn == nil || tn == nil {
 		return
 	}
-	m := fn.out[to]
-	if m == nil {
-		m = map[EdgeKind]Edge{}
-		fn.out[to] = m
+	s, _ := fn.out.get(to)
+	if s == nil {
+		s = &edgeSet{}
+		fn.out.put(to, s)
 	}
-	if _, ok := m[kind]; ok {
+	i := kindIndex(kind)
+	if s.has[i] {
 		return
 	}
-	m[kind] = Edge{From: from, To: to, Kind: kind, Version: v, vk: vk}
-	tn.in[from] = true
+	s.has[i], s.vk[i] = true, k
+	tn.in.put(from, struct{}{})
 	c.stats.Edges++
 }
 
-// bestEdge picks one edge between two nodes. It prefers ww, then wr, then
-// rw, so a cycle is labelled with the most specific anomaly.
-func bestEdge(m map[EdgeKind]Edge) Edge {
-	for _, k := range []EdgeKind{WW, WR, RW} {
-		if e, ok := m[k]; ok {
-			return e
-		}
+// outEdge returns the best edge from one node to another.
+func (c *Checker) outEdge(from *node, to string) (Edge, bool) {
+	s, ok := from.out.get(to)
+	if !ok {
+		return Edge{}, false
 	}
-	return Edge{}
+	return s.best(from.id, to), true
 }
 
 // perTargetMax sets the search budget of one Add: perTargetMax * MaxVisit
@@ -432,24 +491,21 @@ const perTargetMax = 16
 // each other X gets a search from X to n, until the budget is spent. A cycle
 // that is not found because of the budget can only be missed, never made up.
 func (c *Checker) cyclesThrough(n *node) [][]Edge {
-	if len(n.out) == 0 || len(n.in) == 0 {
+	if n.out.len() == 0 || n.in.len() == 0 {
 		return nil // a cycle through n needs an edge out and an edge in
 	}
 	var cycles [][]Edge
 	seen := map[string]bool{}
-	targets := make([]string, 0, len(n.out))
-	for to := range n.out {
-		targets = append(targets, to)
-	}
+	targets := n.out.keyList()
 	sort.Strings(targets) // deterministic results
 	paths := make([][]Edge, len(targets))
 	for i, x := range targets {
-		if !n.in[x] {
+		if _, ok := n.in.get(x); !ok {
 			continue
 		}
 		if xn := c.nodes[x]; xn != nil {
-			if m := xn.out[n.id]; m != nil {
-				paths[i] = []Edge{bestEdge(m)}
+			if e, ok := c.outEdge(xn, n.id); ok {
+				paths[i] = []Edge{e}
 			}
 		}
 	}
@@ -464,7 +520,8 @@ func (c *Checker) cyclesThrough(n *node) [][]Edge {
 		if path == nil {
 			continue
 		}
-		cyc := append([]Edge{bestEdge(n.out[x])}, path...)
+		first, _ := c.outEdge(n, x)
+		cyc := append([]Edge{first}, path...)
 		k := cycleKey(cyc)
 		if !seen[k] {
 			seen[k] = true
@@ -494,10 +551,7 @@ func (c *Checker) shortestPath(from, to string, budget *int) []Edge {
 			if nd == nil {
 				continue
 			}
-			outs := make([]string, 0, len(nd.out))
-			for o := range nd.out {
-				outs = append(outs, o)
-			}
+			outs := nd.out.keyList()
 			sort.Strings(outs)
 			for _, o := range outs {
 				if _, ok := parent[o]; ok {
@@ -509,7 +563,8 @@ func (c *Checker) shortestPath(from, to string, budget *int) []Edge {
 				if visits > c.opts.MaxVisit || *budget < 0 {
 					return nil
 				}
-				parent[o] = step{prev: id, edge: bestEdge(nd.out[o])}
+				e, _ := c.outEdge(nd, o)
+				parent[o] = step{prev: id, edge: e}
 				if o == to {
 					var path []Edge
 					for cur := o; cur != from; cur = parent[cur].prev {
@@ -597,38 +652,38 @@ func (c *Checker) evictLocked(now time.Time) int {
 // removeNode forgets a node and everything indexed under it.
 func (c *Checker) removeNode(n *node) {
 	id := n.id
-	for k := range n.versions {
-		c.unindex(k, id)
-	}
-	for from := range n.in {
+	n.versions.each(func(k verKey, _ struct{}) { c.unindex(k, id) })
+	n.in.each(func(from string, _ struct{}) {
 		if fn := c.nodes[from]; fn != nil {
-			delete(fn.out, id)
+			fn.out.del(id)
 		}
-	}
-	for to := range n.out {
+	})
+	n.out.each(func(to string, _ *edgeSet) {
 		if tn := c.nodes[to]; tn != nil {
-			delete(tn.in, id)
+			tn.in.del(id)
 		}
-	}
+	})
 	for _, t := range n.txns {
 		c.lost.remove(c, t)
 	}
 	delete(c.nodes, id)
 }
 
-// unindex removes a node from the indexes of one version.
-func (c *Checker) unindex(k, id string) {
-	if w, ok := c.writer[k]; ok && w.node == id {
-		delete(c.writer, k)
+// unindex removes a node from the record of one version.
+func (c *Checker) unindex(k verKey, id string) {
+	v := c.vers[k]
+	if v == nil {
+		return
 	}
-	if o, ok := c.overwriter[k]; ok && o.node == id {
-		delete(c.overwriter, k)
+	if v.writer.node == id {
+		v.writer = writeRef{}
 	}
-	if rs := c.readers[k]; rs != nil {
-		rs.del(id)
-		if rs.len() == 0 {
-			delete(c.readers, k)
-		}
+	if v.overwriter.node == id {
+		v.overwriter = writeRef{}
+	}
+	v.readers.del(id)
+	if v.unused() {
+		delete(c.vers, k)
 	}
 }
 
@@ -652,7 +707,7 @@ func (c *Checker) removeTxns(n *node, gone map[*history.Txn]bool) {
 	}
 	n.txns = keep
 
-	still := map[string]bool{}
+	still := map[verKey]bool{}
 	for _, t := range keep {
 		for _, r := range t.Reads {
 			still[vkey(t.Source, r.Version())] = true
@@ -666,47 +721,57 @@ func (c *Checker) removeTxns(n *node, gone map[*history.Txn]bool) {
 			}
 		}
 	}
-	for k := range n.versions {
+	for _, k := range n.versions.keyList() {
 		if !still[k] {
 			c.unindex(k, n.id)
-			delete(n.versions, k)
+			n.versions.del(k)
 			continue
 		}
-		if w, ok := c.writer[k]; ok && w.node == n.id && gone[w.txn] {
-			delete(c.writer, k)
+		v := c.vers[k]
+		if v == nil {
+			continue
 		}
-		if o, ok := c.overwriter[k]; ok && o.node == n.id && gone[o.txn] {
-			delete(c.overwriter, k)
+		if v.writer.node == n.id && gone[v.writer.txn] {
+			v.writer = writeRef{}
+		}
+		if v.overwriter.node == n.id && gone[v.overwriter.txn] {
+			v.overwriter = writeRef{}
+		}
+		if v.unused() {
+			delete(c.vers, k)
 		}
 	}
-	for to, m := range n.out {
-		for kind, e := range m {
-			if !still[e.vk] {
-				delete(m, kind)
+	for _, to := range n.out.keyList() {
+		s, _ := n.out.get(to)
+		for i := range s.has {
+			if s.has[i] && !still[s.vk[i]] {
+				s.has[i] = false
 			}
 		}
-		if len(m) == 0 {
-			delete(n.out, to)
+		if s.empty() {
+			n.out.del(to)
 			if tn := c.nodes[to]; tn != nil {
-				delete(tn.in, n.id)
+				tn.in.del(n.id)
 			}
 		}
 	}
-	for from := range n.in {
+	for _, from := range n.in.keyList() {
 		fn := c.nodes[from]
 		if fn == nil {
-			delete(n.in, from)
+			n.in.del(from)
 			continue
 		}
-		m := fn.out[n.id]
-		for kind, e := range m {
-			if !still[e.vk] {
-				delete(m, kind)
+		s, ok := fn.out.get(n.id)
+		if ok {
+			for i := range s.has {
+				if s.has[i] && !still[s.vk[i]] {
+					s.has[i] = false
+				}
 			}
 		}
-		if len(m) == 0 {
-			delete(fn.out, n.id)
-			delete(n.in, from)
+		if !ok || s.empty() {
+			fn.out.del(n.id)
+			n.in.del(from)
 		}
 	}
 }

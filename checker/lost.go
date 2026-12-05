@@ -24,9 +24,9 @@ import (
 type lostIndex struct {
 	on bool
 
-	rows  map[string]*rowState // row key -> writes to that row
-	dirty map[string]bool      // rows to recount
-	total int                  // sum of rowState.lost
+	rows  map[rowID]*rowState // writes to each row
+	dirty map[rowID]bool      // rows to recount
+	total int                 // sum of rowState.lost
 
 	recounted int64 // rows counted again so far (for tests)
 }
@@ -36,25 +36,28 @@ type rowState struct {
 	writes smallMap[*history.Write, writeRef]
 	// links are rows joined to this one by updates that changed the primary
 	// key, with how many such updates there are.
-	links map[string]int
+	links map[rowID]int
 	// lost is how many lost versions of this row the last count found.
 	lost int
 }
 
 func newLostIndex() lostIndex {
-	return lostIndex{rows: map[string]*rowState{}, dirty: map[string]bool{}}
+	return lostIndex{rows: map[rowID]*rowState{}, dirty: map[rowID]bool{}}
 }
 
-// writeRows returns the rows a write replaced and created a version of. A
-// side is "" when the write has none (an insert or a delete).
-func writeRows(src string, w *history.Write) (oldRow, newRow string) {
+// writeRows returns the rows a write replaced and created a version of,
+// and how many of them there are: an insert or a delete has one, an update
+// two (the same row twice unless the primary key changed).
+func writeRows(src string, w *history.Write) (rows [2]rowID, n int) {
 	if v, ok := w.Replaced(); ok {
-		oldRow = rowKey(src, v.Table, v.Key)
+		rows[n] = rowID{src, v.Table, v.Key}
+		n++
 	}
 	if v, ok := w.Created(); ok {
-		newRow = rowKey(src, v.Table, v.Key)
+		rows[n] = rowID{src, v.Table, v.Key}
+		n++
 	}
-	return oldRow, newRow
+	return rows, n
 }
 
 // add records the writes of a transaction that was just added to node n.
@@ -65,11 +68,8 @@ func (l *lostIndex) add(c *Checker, n *node, t *history.Txn) {
 	for i := range t.Writes {
 		w := &t.Writes[i]
 		ref := writeRef{node: n.id, txn: t, write: w}
-		oldRow, newRow := writeRows(t.Source, w)
-		for _, r := range [2]string{oldRow, newRow} {
-			if r == "" {
-				continue
-			}
+		rows, cnt := writeRows(t.Source, w)
+		for _, r := range rows[:cnt] {
 			st := l.rows[r]
 			if st == nil {
 				st = &rowState{}
@@ -78,8 +78,8 @@ func (l *lostIndex) add(c *Checker, n *node, t *history.Txn) {
 			st.writes.put(w, ref)
 			l.dirty[r] = true
 		}
-		if oldRow != "" && newRow != "" && oldRow != newRow {
-			l.link(oldRow, newRow, 1)
+		if cnt == 2 && rows[0] != rows[1] {
+			l.link(rows[0], rows[1], 1)
 		}
 	}
 	l.touchReads(c, t)
@@ -92,11 +92,11 @@ func (l *lostIndex) remove(c *Checker, t *history.Txn) {
 	}
 	for i := range t.Writes {
 		w := &t.Writes[i]
-		oldRow, newRow := writeRows(t.Source, w)
-		if oldRow != "" && newRow != "" && oldRow != newRow {
-			l.link(oldRow, newRow, -1)
+		rows, cnt := writeRows(t.Source, w)
+		if cnt == 2 && rows[0] != rows[1] {
+			l.link(rows[0], rows[1], -1)
 		}
-		for _, r := range [2]string{oldRow, newRow} {
+		for _, r := range rows[:cnt] {
 			st := l.rows[r]
 			if st == nil {
 				continue
@@ -123,21 +123,21 @@ func (l *lostIndex) touchReads(c *Checker, t *history.Txn) {
 		return
 	}
 	for _, r := range t.Reads {
-		k := rowKey(t.Source, r.Table, r.Key)
+		k := rowID{t.Source, r.Table, r.Key}
 		if l.rows[k] != nil {
 			l.dirty[k] = true
 		}
 	}
 }
 
-func (l *lostIndex) link(a, b string, d int) {
-	for _, p := range [2][2]string{{a, b}, {b, a}} {
+func (l *lostIndex) link(a, b rowID, d int) {
+	for _, p := range [2][2]rowID{{a, b}, {b, a}} {
 		st := l.rows[p[0]]
 		if st == nil {
 			continue
 		}
 		if st.links == nil {
-			st.links = map[string]int{}
+			st.links = map[rowID]int{}
 		}
 		if st.links[p[1]] += d; st.links[p[1]] <= 0 {
 			delete(st.links, p[1])
@@ -146,12 +146,12 @@ func (l *lostIndex) link(a, b string, d int) {
 }
 
 // group returns the row and every row joined to it by primary key changes.
-func (l *lostIndex) group(row string) []string {
+func (l *lostIndex) group(row rowID) []rowID {
 	if l.rows[row] == nil {
 		return nil
 	}
-	seen := map[string]bool{row: true}
-	out := []string{row}
+	seen := map[rowID]bool{row: true}
+	out := []rowID{row}
 	for i := 0; i < len(out); i++ {
 		for o := range l.rows[out[i]].links {
 			if !seen[o] && l.rows[o] != nil {
@@ -190,7 +190,7 @@ func (c *Checker) LostWrites() int {
 		}
 	}
 	for len(l.dirty) > 0 {
-		var start string
+		var start rowID
 		for r := range l.dirty {
 			start = r
 			break
@@ -212,7 +212,7 @@ type sourced struct {
 }
 
 // recount counts the lost versions of a group of rows again.
-func (c *Checker) recount(rows []string) {
+func (c *Checker) recount(rows []rowID) {
 	if len(rows) == 0 {
 		return
 	}
@@ -223,7 +223,7 @@ func (c *Checker) recount(rows []string) {
 	}
 
 	// Versions some writer skipped.
-	skipped := map[string]bool{}
+	skipped := map[verKey]bool{}
 	var starts []sourced
 	for _, ref := range refs {
 		n, t, w := c.nodes[ref.node], ref.txn, ref.write
@@ -231,7 +231,7 @@ func (c *Checker) recount(rows []string) {
 			skipped[vkey(t.Source, v)] = true
 		}
 		if created, ok := w.Created(); ok {
-			if _, replaced := c.overwriter[vkey(t.Source, created)]; !replaced {
+			if !c.replaced(vkey(t.Source, created)) {
 				starts = append(starts, sourced{t.Source, created})
 			}
 		} else if old, ok := w.Replaced(); ok {
@@ -243,7 +243,7 @@ func (c *Checker) recount(rows []string) {
 	}
 
 	// Walk back from each newest version along "based on" links.
-	survived := map[string]bool{}
+	survived := map[verKey]bool{}
 	for _, s := range starts {
 		cur := s.v
 		for steps := 0; steps < 100000; steps++ {
@@ -252,7 +252,7 @@ func (c *Checker) recount(rows []string) {
 				break
 			}
 			survived[k] = true
-			ref, ok := c.writer[k]
+			ref, ok := c.writerOf(k)
 			if !ok {
 				break
 			}
@@ -268,10 +268,10 @@ func (c *Checker) recount(rows []string) {
 		}
 	}
 
-	count := map[string]int{}
+	count := map[rowID]int{}
 	for k := range skipped {
 		if !survived[k] {
-			count[rowOfVkey(k)]++
+			count[k.row()]++
 		}
 	}
 	for _, r := range rows {

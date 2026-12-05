@@ -41,7 +41,7 @@ func addTxnSpan(td ptrace.Traces, traceByte, spanByte byte, txn *history.Txn) {
 	a.PutStr(history.AttrHistory, data)
 }
 
-func newTestProcessor(t *testing.T, cfg *Config) (*isowatch, *consumertest.TracesSink) {
+func newTestProcessor(t testing.TB, cfg *Config) (*isowatch, *consumertest.TracesSink) {
 	t.Helper()
 	sink := new(consumertest.TracesSink)
 	p, err := NewFactory().CreateTraces(context.Background(), processortest.NewNopSettings(typeStr), cfg, sink)
