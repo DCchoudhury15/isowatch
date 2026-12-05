@@ -50,7 +50,7 @@ That is only safe when running the `WHERE` clause twice gives the same rows, so 
 * a volatile function (`random()`, `nextval()`, `clock_timestamp()`, ...) anywhere in the query,
 * `GROUP BY`, `HAVING`, `DISTINCT` and window functions.
 
-The hidden column lists every matching row, so a `count(*)` over a very large table makes the result bigger. Watch only the tables where races matter.
+The hidden column lists the matching rows, but at most one more than `Config.MaxReads` (10,001 by default): the list is picked with `LIMIT`, so PostgreSQL stops early. A `count(*)` over a big table then costs about the same as without IsoWatch, plus up to about 350 KB of hidden column. Rows past the limit are not tracked, and the transaction is counted in `mon.Stats().ReadsCut`.
 
 ## Protection
 

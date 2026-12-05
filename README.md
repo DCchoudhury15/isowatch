@@ -259,7 +259,8 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 | Write skew caught at READ COMMITTED and REPEATABLE READ | **Yes** |
 | Protection: increments lost after IsoWatch protected the transaction | **0 of 640** |
 | Extra latency per transaction (read + update, local Docker) | **About 20 to 55 microseconds** |
-| Checker speed (one CPU core) | **About 300,000 transactions per second** |
+| Checker speed (one CPU core) | **About 370,000 to 500,000 transactions per second** |
+| Collector speed, decoding and checking (one CPU core) | **About 280,000 transactions per second** |
 
 ## What it can and cannot see
 

@@ -66,6 +66,13 @@ collector image are released together with the same version. See
   longer than the window keeps only its recent transactions.
 - `capture/rewrite.Cache`: the plan cache keeps the statements an app keeps
   running, instead of emptying itself when full.
+- `capture/rewrite.MakeWith` with `Options.MaxAggRows`: the hidden list of an
+  aggregate is picked with `LIMIT`, one more than `MaxReads`, so a tracked
+  `count(*)` over a big table costs about the same as an untracked one.
+- `history`: a faster encoder and decoder for the history attribute. The
+  JSON is the same bytes as before; anything unusual falls back to
+  `encoding/json`. The checker keeps its indexes in fewer, smaller objects,
+  so the collector spends less time on garbage collection.
 - Sinks: `NewCheckerSink` checks inside the app, `NewOTelSink` sends
   `isowatch.txn` spans through the app's tracer provider, `MultiSink` does
   both. `NewOTLPSink` and `NewExporterSink` send every transaction to the

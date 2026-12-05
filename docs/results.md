@@ -87,18 +87,24 @@ There are more alerts than lost writes because each alert is one cycle, and one 
 
 | Workload | Time per transaction | About |
 |---|---|---|
-| Every transaction reads and writes the same hot row | 3.0 microseconds | 330,000 per second |
-| Transactions spread over 10,000 rows | 3.8 microseconds | 260,000 per second |
+| Every transaction reads and writes the same hot row | 2.0 microseconds | 500,000 per second |
+| Transactions spread over 10,000 rows | 2.7 microseconds | 370,000 per second |
 
-**Harder cases** (same machine, before and after the December 2026 changes to the checker):
+**Collector** (`go test -bench . ./processor/isowatchprocessor/`): batches of 512 `isowatch.txn` spans, each a read and an update spread over 10,000 rows. The time covers decoding each span, checking it and removing the `isowatch.txn` spans: **3.5 microseconds per transaction**, about 280,000 per second on one core.
+
+**Before and after the December 2026 speed work** (same machine):
 
 | Case | Before | After |
 |---|---|---|
-| Timer work (count lost writes, forget old transactions) with 200,000 transactions in the window, per tick | 303 ms | 4.6 ms |
-| A hot row read by up to 20,000 transactions per version, per transaction | 30 microseconds | 4.7 microseconds |
-| A report that read 5,000 rows and commits after all of them changed | 80 ms | 5.3 ms |
+| Collector, per transaction (decode and check) | 8.4 microseconds | 3.5 microseconds |
+| Decoding one history attribute (read one row, update it) | 5.5 microseconds | 0.8 microseconds |
+| Encoding it in the app | 1.6 microseconds | 0.5 microseconds |
+| Timer work (count lost writes, forget old transactions) with 200,000 transactions in the window, per tick | 303 ms | 3.9 ms |
+| A hot row read by up to 20,000 transactions per version, per transaction | 30 microseconds | 4.0 microseconds |
+| A report that read 5,000 rows and commits after all of them changed | 80 ms | 3.7 ms |
+| `SELECT count(*)` over 200,000 rows, tracked (plain: 14 ms) | 118 ms | 15 ms |
 
-The checker holds one lock while it works, so the time in the first row is time when no new transaction can be added.
+The checker holds one lock while it works, so the timer work is time when no new transaction can be added. The history is still the same JSON: the new encoder writes the same bytes as before, and the decoder falls back to Go's `encoding/json` for anything it does not expect, so old and new apps and collectors work together.
 
 **Capture overhead** (`go test -bench . ./capture/`): one transaction that reads one row and updates it, against local Docker PostgreSQL, 3,000 transactions, three runs:
 
