@@ -71,8 +71,13 @@ collector image are released together with the same version. See
   `count(*)` over a big table costs about the same as an untracked one.
 - `history`: a faster encoder and decoder for the history attribute. The
   JSON is the same bytes as before; anything unusual falls back to
-  `encoding/json`. The checker keeps its indexes in fewer, smaller objects,
-  so the collector spends less time on garbage collection.
+  `encoding/json`.
+- `checker`: the window is kept in blocks of records that refer to each
+  other by number, with no pointers in most of it, so Go's garbage
+  collector does not have to scan it. Rows and row versions are numbers.
+  About twice as fast per transaction, a quarter of the timer work, and
+  about 20% less memory per transaction in the collector. Results are the
+  same as before.
 - Sinks: `NewCheckerSink` checks inside the app, `NewOTelSink` sends
   `isowatch.txn` spans through the app's tracer provider, `MultiSink` does
   both. `NewOTLPSink` and `NewExporterSink` send every transaction to the

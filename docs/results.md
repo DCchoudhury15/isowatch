@@ -83,28 +83,36 @@ There are more alerts than lost writes because each alert is one cycle, and one 
 
 ## 6. Speed
 
-**Checker** (`go test -bench . ./checker/`), one CPU core:
+**Checker** (`go test -bench . -cpu 1 ./checker/`), one CPU core. The time includes Go's garbage collection:
 
 | Workload | Time per transaction | About |
 |---|---|---|
-| Every transaction reads and writes the same hot row | 2.0 microseconds | 500,000 per second |
-| Transactions spread over 10,000 rows | 2.7 microseconds | 370,000 per second |
+| Every transaction reads and writes the same hot row | 1.7 microseconds | 600,000 per second |
+| Transactions spread over 10,000 rows | 2.0 microseconds | 500,000 per second |
 
-**Collector** (`go test -bench . ./processor/isowatchprocessor/`): batches of 512 `isowatch.txn` spans, each a read and an update spread over 10,000 rows. The time covers decoding each span, checking it and removing the `isowatch.txn` spans: **3.5 microseconds per transaction**, about 280,000 per second on one core.
+**Collector** (`go test -bench . -cpu 1 ./processor/isowatchprocessor/`): batches of 512 `isowatch.txn` spans, each a read and an update spread over 10,000 rows. The time covers decoding each span, checking it and removing the `isowatch.txn` spans: **3.0 microseconds per transaction** on one core, about 330,000 per second. With the default 2 minute window it holds about **1.3 KB per transaction** (1.7 KB before), so 10,000 transactions per second need about 1.6 GB.
 
-**Before and after the December 2026 speed work** (same machine):
+**Before and after the December 2026 speed work** (same machine, all cores):
 
 | Case | Before | After |
 |---|---|---|
-| Collector, per transaction (decode and check) | 8.4 microseconds | 3.5 microseconds |
-| Decoding one history attribute (read one row, update it) | 5.5 microseconds | 0.8 microseconds |
+| Collector, per transaction (decode and check) | 8.4 microseconds | 2.7 microseconds |
+| Decoding one history attribute (read one row, update it) | 5.5 microseconds | 0.7 microseconds |
 | Encoding it in the app | 1.6 microseconds | 0.5 microseconds |
-| Timer work (count lost writes, forget old transactions) with 200,000 transactions in the window, per tick | 303 ms | 3.9 ms |
-| A hot row read by up to 20,000 transactions per version, per transaction | 30 microseconds | 4.0 microseconds |
-| A report that read 5,000 rows and commits after all of them changed | 80 ms | 3.7 ms |
+| Timer work (count lost writes, forget old transactions) with 200,000 transactions in the window, per tick | 303 ms | 1.0 ms |
+| A hot row read by up to 20,000 transactions per version, per transaction | 30 microseconds | 2.5 microseconds |
+| A report that read 5,000 rows and commits after all of them changed | 80 ms | 1.2 ms |
 | `SELECT count(*)` over 200,000 rows, tracked (plain: 14 ms) | 118 ms | 15 ms |
 
 The checker holds one lock while it works, so the timer work is time when no new transaction can be added. The history is still the same JSON: the new encoder writes the same bytes as before, and the decoder falls back to Go's `encoding/json` for anything it does not expect, so old and new apps and collectors work together.
+
+How the checker got faster:
+
+* **Most of its memory holds no pointers.** Each row gets a number the first time it is seen, and a row version is one 64-bit number (row number and xmin). Transactions, nodes and versions are kept in blocks of records that refer to each other by number. Go's garbage collector has to look inside memory that holds pointers, and the window can hold millions of transactions. It does not look inside these blocks, so it has much less to scan.
+* **Few allocations.** The blocks never move, so each record keeps its first few readers, edges and versions in arrays of its own. A usual transaction allocates nothing in the checker.
+* **Lost writes are recounted with numbers.** The recount works on row and version numbers with buffers kept between calls, instead of building new maps keyed by strings each time.
+
+The new checker was compared with the previous one on 214,848 random transactions (both groupings, out of order arrival, eviction, several clusters, primary key changes, deletes, savepoints): every anomaly, step, lost write count and counter was the same.
 
 **Capture overhead** (`go test -bench . ./capture/`): one transaction that reads one row and updates it, against local Docker PostgreSQL, 3,000 transactions, three runs:
 
