@@ -137,7 +137,9 @@ func run(o options, log *slog.Logger) error {
 	var sinkStats func() capture.ExporterStats // only with the otlp sink
 	switch o.sink {
 	case "log":
-		opts := checker.Options{}
+		// This sink is the only one to see each transaction, and
+		// logAnomaly uses only names, trace ids and steps.
+		opts := checker.Options{Compact: true}
 		if o.groupBy == "trace" {
 			opts.GroupBy = checker.ByTrace
 		}

@@ -137,6 +137,7 @@ func (c *Checker) predFor(src uint32, id string) int32 {
 		return p
 	}
 	p := c.preds.alloc()
+	k.id = strings.Clone(k.id) // not a slice of the transaction's history
 	c.predAt(p).key = k
 	c.predIDs[k] = p
 	return p

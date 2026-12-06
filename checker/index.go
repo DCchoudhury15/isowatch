@@ -2,6 +2,7 @@ package checker
 
 import (
 	"math"
+	"strings"
 	"time"
 )
 
@@ -37,6 +38,7 @@ func (n *names) id(s string) uint32 {
 		n.ids = map[string]uint32{}
 	}
 	i := uint32(len(n.list))
+	s = strings.Clone(s) // kept for good: not a slice of something bigger
 	n.ids[s] = i
 	n.list = append(n.list, s)
 	return i

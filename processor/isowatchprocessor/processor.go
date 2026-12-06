@@ -55,6 +55,9 @@ func newProcessor(set processor.Settings, cfg *Config, next consumer.Traces) (*i
 			MaxDepth:     cfg.MaxDepth,
 			IgnoreTables: cfg.IgnoreTables,
 			IgnoreNames:  cfg.IgnoreNames,
+			// Each Txn is decoded from one history attribute; only the
+			// trace, span and name of anomaly transactions are used here.
+			Compact: true,
 		}),
 		issues: newIssues(cfg),
 		now:    time.Now,

@@ -80,6 +80,18 @@ type Options struct {
 	// IgnoreNames lists transaction names that are allowed to race. An
 	// anomaly is ignored when any transaction in it has one of these names.
 	IgnoreNames []string
+	// Compact keeps less of each transaction. After Add, the Txn's Reads,
+	// Writes and Preds are dropped (the checker keeps its own copy of what
+	// it needs), and its statements are copied out of the strings they
+	// came in, each distinct statement kept once; so are new row keys.
+	// Anomaly.Txns then have no Reads, Writes or Preds. Add changes the
+	// Txn it is given, so the caller must not use it afterwards (in a
+	// capture.MultiSink, put a CheckerSink with Compact last).
+	//
+	// It is for a Txn decoded from one big string, like the collector's
+	// history attribute: a string sliced out of it keeps all of it in
+	// memory as long as the transaction is in the window.
+	Compact bool
 }
 
 // Edge is one dependency between two nodes.
@@ -196,8 +208,9 @@ type Checker struct {
 	visits     int64  // nodes visited by cycle searches so far (for tests)
 	epoch      uint32 // marks nodes seen by the current search
 	idBuf      []byte
-	cur        int32   // the node of the transaction being added
-	others     []int32 // readers of new edges between two other nodes, see Add
+	cur        int32             // the node of the transaction being added
+	others     []int32           // readers of new edges between two other nodes, see Add
+	stmts      map[string]string // statements kept once, with Compact
 }
 
 // New returns a Checker.
@@ -391,7 +404,31 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 		c.stats.Anomalies++
 		found = append(found, a)
 	}
+	if c.opts.Compact {
+		c.compact(t)
+	}
 	return found
+}
+
+// maxStmts caps how many distinct statements Compact keeps for sharing.
+// Past it the table starts again; statements are then copied, not shared.
+const maxStmts = 20000
+
+// compact drops what the checker no longer needs from t, and copies the
+// strings it keeps out of whatever they were sliced from.
+func (c *Checker) compact(t *history.Txn) {
+	t.Reads, t.Writes, t.Preds = nil, nil, nil
+	if c.stmts == nil || len(c.stmts) >= maxStmts {
+		c.stmts = make(map[string]string)
+	}
+	for i, q := range t.Statements {
+		k, ok := c.stmts[q]
+		if !ok {
+			k = strings.Clone(q)
+			c.stmts[k] = k
+		}
+		t.Statements[i] = k
+	}
 }
 
 // ignored reports whether an ignore rule matches the anomaly.

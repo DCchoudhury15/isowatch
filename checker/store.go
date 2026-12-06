@@ -2,6 +2,7 @@ package checker
 
 import (
 	"math"
+	"strings"
 
 	"github.com/DCchoudhury15/isowatch/history"
 )
@@ -147,7 +148,8 @@ func (c *Checker) row(src uint32, table, key string) uint32 {
 	tid := c.lastTableID
 	if !c.haveTable || table != c.lastTable {
 		tid = c.names.id(table)
-		c.lastTable, c.lastTableID, c.haveTable = table, tid, true
+		// The kept copy, not table: that may be a slice of a big string.
+		c.lastTable, c.lastTableID, c.haveTable = c.names.list[tid], tid, true
 	}
 	k := rowKey{src: src, table: tid, key: key}
 	if r, ok := c.rowIDs[k]; ok {
@@ -156,6 +158,9 @@ func (c *Checker) row(src uint32, table, key string) uint32 {
 	}
 	r := uint32(c.rows.alloc())
 	rec := c.rowAt(r)
+	if c.opts.Compact {
+		k.key = strings.Clone(k.key) // not a slice of the transaction's history
+	}
 	rec.key, rec.refs = k, 1
 	if rec.writes.keys == nil {
 		rec.writes.keys = rec.w0[:0]
