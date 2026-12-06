@@ -26,6 +26,7 @@ IsoWatch wraps your pgx transaction. For each statement on a watched table it ad
 | `UPDATE accounts SET balance = $1 WHERE id = $2` | `UPDATE ... RETURNING old.xmin::text, old.id::text, new.xmin::text, new.id::text` |
 | `SELECT count(*) FROM doctors WHERE on_call` | `SELECT count(*), (SELECT json_agg(...) FROM doctors WHERE on_call)::text, pg_current_snapshot()::text FROM doctors WHERE on_call`: every row the count read, and the snapshot (see 5b) |
 | `UPDATE issue SET n = (SELECT count(*) FROM comment WHERE issue_id = $1) WHERE id = $1` | the `RETURNING` above, plus the rows of a copy of the count and the snapshot |
+| `SELECT count(*) FROM issue_label JOIN issue ON ... WHERE label_id = $1 AND is_closed` | two lists: the `issue_label` rows of the label, and the issues they join to, closed or not (see 5c) |
 
 `RETURNING old.xmin` is new in PostgreSQL 18. It tells us exactly which version an update or delete replaced.
 
@@ -111,6 +112,29 @@ A count that lists its own new comment (A's count lists A's comment) shows that 
 A cycle, and the alert says: *Stale value written to issue(1): txn B read rows of comment chosen by a condition (for example a count) but could not see comment(9), which txn A was writing at the same time, then replaced txn A's version of issue(1), so txn A's change to it is lost.*
 
 Again nothing is guessed. The comment's version is in a count's own result, and the snapshot comes from PostgreSQL. A link is only added when the snapshot proves the writer was still running (or had not started), and only between transactions that overlapped in time.
+
+## 5c. A count over a join
+
+Gitea also keeps the number of closed issues of each label in the label row, counted with a join:
+
+```sql
+UPDATE label SET num_closed_issues = (
+  SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id
+  WHERE issue_label.label_id = $1 AND issue.is_closed = true
+) WHERE id = $1
+```
+
+A closes issue 1 and B closes issue 2, both with this label, at the same time. Each count misses the other's close, and the label ends up with 1 closed issue instead of 2. We measured 3 or 4 of 30 when 30 labeled issues were closed at once.
+
+Here the missed row is not new: issue 2 existed, it just was not closed yet when A counted. So IsoWatch lists, for the join, the `issue_label` rows of the label (a read by condition, as in 5b) and **every issue they join to, closed or not**: the count depends on all of them. A's list has issue 2 at its old version, and B replaced that version when it closed the issue:
+
+* A read issue 2 before B closed it: `A -rw-> B`
+* B read issue 1 before A closed it: `B -rw-> A`
+* and one replaced the other's label version: `A -ww-> B`
+
+The alert says: *Stale value written to label(1): txn B read issue(1) before txn A changed it, and in the same statement replaced txn A's version of label(1), so txn A's change to it is lost.* "In the same statement" matters: the count was read and the label written by one `UPDATE`, so the value written came from the stale read. For the same reason the fix does not say "add `FOR UPDATE`" (the read is inside an `UPDATE` and cannot take a lock of its own). It says to lock the label row at the start of the transaction, which every one of these transactions writes.
+
+Which table's condition is followed, and what a join does not follow, is in [Limitations](limitations.md#aggregates-over-a-join).
 
 ## 6. Kinds of anomalies
 

@@ -19,7 +19,7 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 | Statement | Why |
 |---|---|
 | `SELECT` with `GROUP BY`, `HAVING`, `DISTINCT` or window functions | Adding a plain column would break the query |
-| Aggregates (`count`, `sum`, ...) over a join or subquery, with `FILTER`, or with a volatile function such as `random()` in `WHERE` | See "Aggregates" below |
+| Aggregates (`count`, `sum`, ...) over a subquery, an outer join or three or more tables, with `FILTER`, or with a volatile function such as `random()` in `WHERE` | See "Aggregates" below |
 | `SELECT` with `WITH`, `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `SELECT INTO` | Table names may refer to something else; kept simple on purpose |
 | Watched tables inside subqueries, or behind a join that has its own alias | Only tables directly in `FROM` (including plain joins) are tracked. One exception: an aggregate subquery in an `UPDATE`'s `SET` or `WHERE`, or a `DELETE`'s `WHERE`, is tracked as a read by condition when it meets the rules below |
 | `MERGE` | Not supported yet |
@@ -34,7 +34,8 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 * **Most phantoms.** A row that another transaction was inserting (or changing so that it matches) is invisible to a read by condition. IsoWatch sees this only for **aggregates** (see "Reads by condition" below), and only once some read of the same condition lists that row while its writer is still in the window. A count that includes its own new row, as Gitea's comment count does, is enough. Not seen yet:
   * plain `SELECT ... WHERE` without an aggregate: when it returns no rows, there is no row to carry the snapshot, which is exactly the "check nothing exists, then insert" pattern;
-  * `EXISTS (...)`, `INSERT ... SELECT ... WHERE NOT EXISTS`, and aggregates over a join (Gitea's closed-issue count per label joins two tables);
+  * `EXISTS (...)` and `INSERT ... SELECT ... WHERE NOT EXISTS`;
+  * in an aggregate over a join, rows added to the joined table (only the driving table's condition is followed, see "Aggregates over a join");
   * a missed row that no read of the same condition ever lists, for example when nobody counts again after the insert.
 * **Anomalies across separate transactions** of one request are only found with `group_by: trace` in the collector, or `checker.ByTrace` in your app. By default each database transaction is checked on its own.
 * **Very long transactions.** Transactions are forgotten after the window (2 minutes by default). A cycle with a transaction older than that is missed. Set the window longer than your longest transaction. With `group_by: trace`, a request that runs longer than the window (a worker that keeps one trace open) keeps only its transactions from the last window.
@@ -44,11 +45,11 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 ## Aggregates
 
-An aggregate over one watched table, like `SELECT count(*) FROM doctors WHERE on_call`, is tracked by adding one hidden column: a subquery with the same `FROM` and `WHERE` that lists the version of every row the aggregate read. It is part of the same statement, so PostgreSQL runs it on the same snapshot.
+An aggregate over one watched table, like `SELECT count(*) FROM doctors WHERE on_call`, is tracked by adding one hidden column: a subquery with the same `FROM` and `WHERE` that lists the version of every row the aggregate read. It is part of the same statement, so PostgreSQL runs it on the same snapshot. An aggregate over two tables joined by an inner join is tracked too, see "Aggregates over a join".
 
 That is only safe when running the `WHERE` clause twice gives the same rows, so these shapes stay untracked:
 
-* aggregates over a join or a subquery,
+* aggregates over a subquery, an outer join (`LEFT`, `RIGHT`, `FULL`), `JOIN ... USING`, `NATURAL JOIN`, a join with its own alias, or three or more tables,
 * `FILTER (WHERE ...)`, which reads rows it then ignores,
 * a volatile function (`random()`, `nextval()`, `clock_timestamp()`, ...) anywhere in the query,
 * `GROUP BY`, `HAVING`, `DISTINCT` and window functions.
@@ -70,6 +71,26 @@ Anything else keeps the old tracking (the rows are still recorded as reads, with
 Two reads only count as the same condition when the SQL and the values match exactly. `issue_id = 5` and `issue_id = $1` with 5, or the same value sent as text by one client and as binary by another, are two conditions. That can only hide a phantom, never invent one.
 
 **Cost.** For an aggregate subquery inside an `UPDATE` or `DELETE`, a copy of it runs once more in `RETURNING` to list the rows it read, so the count is computed twice. On an indexed condition (like `issue_id = $1`) that is cheap; on a count over many rows it doubles that work.
+
+Conditions are compared as text written in one form: `SELECT 1 FROM schema.table WHERE ...`, with the table's own name or alias taken off its columns. So `FROM comment c WHERE c.issue_id = $1` and `FROM comment WHERE issue_id = $1` are the same condition.
+
+## Aggregates over a join
+
+An aggregate over two watched tables joined by an inner join (`FROM a JOIN b ON ...` or `FROM a, b WHERE ...`), like Gitea's closed-issue count per label:
+
+```sql
+SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id
+WHERE issue_label.label_id = $1 AND issue.is_closed = true
+```
+
+is followed from one of the two tables, the **driving table**:
+
+* The driving table's own conditions (`label_id = $1`) are a read by condition, with the same rules as above. So a row added to it at the same time (a label put on another closed issue) is found. Its condition has the same text as a plain count over that table, so Gitea's `num_issues` count and its `num_closed_issues` join share evidence.
+* The rows of the other table that the driving rows join to are recorded as plain reads, **without** that table's own conditions (`is_closed`). The count depends on every one of them: closing one of those issues changes it. So an issue another transaction closed at the same time is a row the count read and that changed.
+
+The driving table is the one whose own conditions compare a column to a value (`label_id = $1`), when only one does. When both or neither do, and exactly one table is joined on its whole primary key (`issue.id`), the other table drives, as each of its rows finds at most one row of that table. Otherwise it is the first table in `FROM`. Every column must be known to belong to one of the two tables (a bare name must be a column of exactly one of them), and at least one condition must use both tables.
+
+Not followed: rows added to the other table (a new issue that joins an existing label row), and rows of the other table that change so that they join a driving row for the first time. Both can only hide an anomaly. A join adds two hidden lists, and the joined list is picked with `DISTINCT`, so the join runs once more without the other table's conditions.
 
 ## Protection
 

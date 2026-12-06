@@ -90,7 +90,7 @@ There are more alerts than lost writes because each alert is one cycle, and one 
 | Every transaction reads and writes the same hot row | 1.7 microseconds | 600,000 per second |
 | Transactions spread over 10,000 rows | 2.0 microseconds | 500,000 per second |
 
-**Collector** (`go test -bench . -cpu 1 ./processor/isowatchprocessor/`): batches of 512 `isowatch.txn` spans, each a read and an update spread over 10,000 rows. The time covers decoding each span, checking it and removing the `isowatch.txn` spans: **3.0 microseconds per transaction** on one core, about 330,000 per second. With the default 2 minute window it holds about **1.3 KB per transaction** (1.7 KB before), so 10,000 transactions per second need about 1.6 GB.
+**Collector** (`go test -bench . -cpu 1 ./processor/isowatchprocessor/`): batches of 512 `isowatch.txn` spans, each a read and an update spread over 10,000 rows. The time covers decoding each span, checking it and removing the `isowatch.txn` spans: **3.0 microseconds per transaction** on one core, about 330,000 per second. With the default 2 minute window it holds about **930 bytes per transaction**, so 10,000 transactions per second need about 1.1 GB (`TestKeepsLittlePerTransaction`). It was 1.4 KB before the checker stopped keeping each transaction's history string: a row key or statement sliced out of that string kept all of it in memory. The checker now copies the few strings it keeps, shares equal statements, and drops the reads and writes it has already turned into its own records. That costs about 1% more CPU.
 
 **Before and after the December 2026 speed work** (same machine, all cores):
 
@@ -160,4 +160,14 @@ In that first run IsoWatch saw nothing: the missed comment is a phantom, and Iso
 
 The proxy reports every cycle it finds; the collector groups them into issues (one per kind of bug). The same statement shape is also found from the pgx library, from `database/sql` (plain and prepared statements) and through the proxy in every pgx query mode (`TestDetectsStaleCount`, `TestSQLStaleCount`, `TestStaleCountThroughProxy`, on a real server).
 
-**What the trial showed is missing.** Listmonk writes most of its SQL as `WITH` queries, which are not tracked, so IsoWatch saw only 42% of its statements. Gitea's closed-issue count per label is an aggregate over a join, which is not tracked as a read by condition. Both are listed in [Limitations](limitations.md).
+The closed-issue count of a label is a count over a join (`issue_label JOIN issue`), which IsoWatch now follows too (see [How it works](how-it-works.md#5c-a-count-over-a-join)). Two runs through the proxy, each with a new label:
+
+| Load | `num_issues` stored and real | `num_closed_issues` stored and real | IsoWatch |
+|---|---|---|---|
+| 30 issues with the label created at once | 30 and 30 | 0 and 0 | none |
+| then all 30 closed at once (run 1) | 30 and 30 | **3** and 30 | 382 alerts, all from the label recount: 29 "Stale value written to public.label(...)", 353 write skews (two recounts that each missed the other's close) |
+| then all 30 closed at once (run 2) | 30 and 30 | **4** and 30 | 372 alerts: 29 stale value, 342 write skews and 1 `G2-item`; 371 of them say to lock the label row at the start of the transaction |
+
+`TestDetectsStaleJoinCountOnClose` and `TestDetectsStaleJoinCountOnLabel` replay both ways this count goes wrong (issues closed at once, and the label put on issues at once) on a real server; `TestLockedJoinRecountStaysQuiet` checks that locking the label row first fixes the count and gives no alert.
+
+**What the trial showed is missing.** Listmonk writes most of its SQL as `WITH` queries, which are not tracked, so IsoWatch saw only 42% of its statements. That is listed in [Limitations](limitations.md).

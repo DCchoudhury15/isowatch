@@ -83,6 +83,24 @@ collector image are released together with the same version. See
   session are used (no `now()`, no outer columns, no row level security).
   Works in the pgx wrapper, in `database/sql` (`Recorder.StatementArgs`) and
   in the proxy. `rewrite.Table` has `Columns` and `RowSecurity`.
+- Aggregates over two tables joined by an inner join, in a `SELECT` or as a
+  subquery in an `UPDATE` or `DELETE` (like Gitea's closed-issue count per
+  label). The driving table's own conditions are a read by condition, and
+  the rows of the other table it joins to are recorded as reads without
+  that table's own conditions, so a change that would alter the count is
+  seen. Condition texts are now written in one form (`SELECT 1 FROM
+  schema.table WHERE ...`, without the table's own qualifiers), so the same
+  condition written with an alias or in a join has the same id.
+- `checker`: when a read and a write of one statement run (like `UPDATE
+  label SET n = (SELECT count(*) ...)`) form a cycle, the summary says
+  "Stale value written to ...", and the fix says to lock the written row at
+  the start of the transaction instead of "add FOR UPDATE" to the
+  `UPDATE`. A row is only named when every transaction of the cycle writes
+  it.
+- `checker`: `Options.Compact` drops each transaction's reads and writes
+  once the checker has its own copy, and copies the strings it keeps out of
+  the history string they came in. The collector and the proxy's `log` sink
+  use it: about 930 bytes per transaction in the window instead of 1.4 KB.
 - `history`: a faster encoder and decoder for the history attribute. The
   JSON is the same bytes as before; anything unusual falls back to
   `encoding/json`.

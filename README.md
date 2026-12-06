@@ -257,6 +257,7 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 | False alarms with `SELECT ... FOR UPDATE` | **0** |
 | False alarms at SERIALIZABLE (random transfers, every run) | **0** |
 | Real race in Gitea, run unchanged through the proxy: 30 comments at once, stored count 4 | **Found** (a count that missed comments being added); no alerts on other paths |
+| The same for a label's closed issues (a count over a join): 30 issues closed at once, stored count 3 | **Found** (counts that missed issues closed at the same time) |
 | Write skew caught at READ COMMITTED and REPEATABLE READ | **Yes** |
 | Protection: increments lost after IsoWatch protected the transaction | **0 of 640** |
 | Extra latency per transaction (read + update, local Docker) | **About 20 to 55 microseconds** |
@@ -268,7 +269,7 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 
 IsoWatch is careful: when it is not sure it can rewrite a query safely, it runs the query unchanged and simply does not track it. That can cause a missed anomaly, but never a false alarm and never a broken query.
 
-Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](docs/results.md#8-real-apps-unchanged-through-the-proxy)). It does not yet track aggregates over joins, `GROUP BY`, `DISTINCT`, `UNION`, `WITH` queries, subqueries, `MERGE`, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
+Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](docs/results.md#8-real-apps-unchanged-through-the-proxy)). Counts over a join of two tables are followed too. It does not yet track aggregates over three or more tables or outer joins, `GROUP BY`, `DISTINCT`, `UNION`, `WITH` queries, subqueries, `MERGE`, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
 
 ## Is this new?
 
