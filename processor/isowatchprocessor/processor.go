@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,53 +188,41 @@ func (p *isowatch) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 	var all []found
 	var txns, bad int64
 	drop := p.cfg.DropTxnSpans
-	rss := td.ResourceSpans()
-	for i := 0; i < rss.Len(); i++ {
-		sss := rss.At(i).ScopeSpans()
-		for j := 0; j < sss.Len(); j++ {
-			spans := sss.At(j).Spans()
-			hasTxn := false
-			for k := 0; k < spans.Len(); k++ {
-				span := spans.At(k)
-				if span.Name() != history.SpanName {
-					continue
-				}
-				hasTxn = true
-				txn, err := decode(span)
-				if err != nil {
-					bad++
-					p.logger.Debug("skipping bad isowatch span", zap.Error(err))
-					continue
-				}
-				// The anomaly span is a child of the isowatch.txn span. If
-				// that span is dropped, it hangs from the request span that
-				// ran the transaction instead, and links point there too.
-				parent := span.SpanID()
-				if drop {
-					parent = span.ParentSpanID()
-					txn.SpanID = ""
-					if !parent.IsEmpty() {
-						txn.SpanID = parent.String()
-					}
-				}
-				txns++
-				for _, a := range p.checker.Add(txn) {
-					s := p.observe(ctx, a)
-					if s.span {
-						all = append(all, found{anomaly: a, issue: s, trace: span.TraceID(), parent: parent})
-					}
-				}
-			}
-			if drop && hasTxn {
-				spans.RemoveIf(func(s ptrace.Span) bool { return s.Name() == history.SpanName })
-			}
+	buf := spanBufs.Get().(*[]txnSpan)
+	items := txnSpans(td, (*buf)[:0])
+	defer func() {
+		clear(items) // let the spans and transactions go
+		*buf = items[:0]
+		spanBufs.Put(buf)
+	}()
+	decodeInOrder(items, func(it *txnSpan) {
+		if it.err != nil {
+			bad++
+			p.logger.Debug("skipping bad isowatch span", zap.Error(it.err))
+			return
 		}
+		txn := it.txn
+		// The anomaly span is a child of the isowatch.txn span. If that
+		// span is dropped, it hangs from the request span that ran the
+		// transaction instead, and links point there too.
+		parent := it.span.SpanID()
 		if drop {
-			sss.RemoveIf(func(ss ptrace.ScopeSpans) bool { return ss.Spans().Len() == 0 })
+			parent = it.span.ParentSpanID()
+			txn.SpanID = ""
+			if !parent.IsEmpty() {
+				txn.SpanID = parent.String()
+			}
 		}
-	}
+		txns++
+		for _, a := range p.checker.Add(txn) {
+			s := p.observe(ctx, a)
+			if s.span {
+				all = append(all, found{anomaly: a, issue: s, trace: it.span.TraceID(), parent: parent})
+			}
+		}
+	})
 	if drop {
-		rss.RemoveIf(func(rs ptrace.ResourceSpans) bool { return rs.ScopeSpans().Len() == 0 })
+		dropTxnSpans(td)
 	}
 	if txns > 0 {
 		p.tel.transactions.Add(ctx, txns)
@@ -248,6 +237,94 @@ func (p *isowatch) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 		return nil // only isowatch.txn spans, all dropped
 	}
 	return p.next.ConsumeTraces(ctx, td)
+}
+
+// txnSpan is one isowatch.txn span and what it decodes to.
+type txnSpan struct {
+	span ptrace.Span
+	txn  *history.Txn
+	err  error
+}
+
+// spanBufs keeps the lists of spans between batches.
+var spanBufs = sync.Pool{New: func() any { return new([]txnSpan) }}
+
+// txnSpans appends the isowatch.txn spans of td to out, in order.
+func txnSpans(td ptrace.Traces, out []txnSpan) []txnSpan {
+	rss := td.ResourceSpans()
+	for i := 0; i < rss.Len(); i++ {
+		sss := rss.At(i).ScopeSpans()
+		for j := 0; j < sss.Len(); j++ {
+			spans := sss.At(j).Spans()
+			for k := 0; k < spans.Len(); k++ {
+				if span := spans.At(k); span.Name() == history.SpanName {
+					out = append(out, txnSpan{span: span})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// dropTxnSpans removes the isowatch.txn spans from td, and the scopes and
+// resources left empty.
+func dropTxnSpans(td ptrace.Traces) {
+	rss := td.ResourceSpans()
+	for i := 0; i < rss.Len(); i++ {
+		sss := rss.At(i).ScopeSpans()
+		for j := 0; j < sss.Len(); j++ {
+			sss.At(j).Spans().RemoveIf(func(s ptrace.Span) bool { return s.Name() == history.SpanName })
+		}
+		sss.RemoveIf(func(ss ptrace.ScopeSpans) bool { return ss.Spans().Len() == 0 })
+	}
+	rss.RemoveIf(func(rs ptrace.ResourceSpans) bool { return rs.ScopeSpans().Len() == 0 })
+}
+
+// decodeChunk is how many spans one decoding goroutine takes at a time.
+const decodeChunk = 64
+
+// decodeInOrder decodes the spans and calls add for each one, in order.
+//
+// Only the checker has to see transactions one at a time; decoding a span
+// does not. So for a big batch, other goroutines decode chunks of spans
+// ahead while this one adds the chunks already decoded to the checker.
+// The checker sees the same transactions in the same order as with no
+// goroutines at all, so the results are the same.
+func decodeInOrder(items []txnSpan, add func(*txnSpan)) {
+	chunks := (len(items) + decodeChunk - 1) / decodeChunk
+	workers := min(runtime.GOMAXPROCS(0)-1, chunks-1)
+	if workers < 1 {
+		for i := range items {
+			items[i].txn, items[i].err = decode(items[i].span)
+			add(&items[i])
+		}
+		return
+	}
+	done := make([]chan struct{}, chunks)
+	for c := range done {
+		done[c] = make(chan struct{})
+	}
+	var next atomic.Int64
+	for w := 0; w < workers; w++ {
+		go func() {
+			for {
+				c := int(next.Add(1)) - 1
+				if c >= chunks {
+					return
+				}
+				for i := c * decodeChunk; i < min((c+1)*decodeChunk, len(items)); i++ {
+					items[i].txn, items[i].err = decode(items[i].span)
+				}
+				close(done[c])
+			}
+		}()
+	}
+	for c := 0; c < chunks; c++ {
+		<-done[c]
+		for i := c * decodeChunk; i < min((c+1)*decodeChunk, len(items)); i++ {
+			add(&items[i])
+		}
+	}
 }
 
 // observe handles one anomaly: it updates its issue and the metrics, and
@@ -384,6 +461,9 @@ func (p *isowatch) appendAnomalies(td ptrace.Traces, all []found) {
 		}
 		attrs.PutStr("isowatch.anomaly.kind", string(a.Kind))
 		attrs.PutBool("isowatch.anomaly.unexpected", a.Unexpected)
+		if a.Phantom {
+			attrs.PutBool("isowatch.anomaly.phantom", true)
+		}
 		attrs.PutStr("isowatch.anomaly.summary", a.Summary)
 		attrs.PutStr("isowatch.anomaly.fix", a.Fix)
 		if names := a.Names(); len(names) > 0 {

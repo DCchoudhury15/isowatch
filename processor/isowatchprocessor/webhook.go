@@ -32,6 +32,7 @@ type webhookMessage struct {
 type webhookAnomaly struct {
 	Kind       string   `json:"kind"`
 	Unexpected bool     `json:"unexpected"`
+	Phantom    bool     `json:"phantom,omitempty"`
 	Summary    string   `json:"summary"`
 	Fix        string   `json:"fix"`
 	Traces     []string `json:"traces"`
@@ -63,7 +64,7 @@ func (h *webhook) notify(ctx context.Context, s seen, a checker.Anomaly) {
 		Event: "repeat",
 		Issue: s.issue,
 		Anomaly: webhookAnomaly{
-			Kind: string(a.Kind), Unexpected: a.Unexpected, Summary: a.Summary, Fix: a.Fix,
+			Kind: string(a.Kind), Unexpected: a.Unexpected, Phantom: a.Phantom, Summary: a.Summary, Fix: a.Fix,
 			Traces: a.TraceIDs(), Names: a.Names(),
 		},
 	}
