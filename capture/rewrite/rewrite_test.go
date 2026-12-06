@@ -1,6 +1,7 @@
 package rewrite
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -51,11 +52,11 @@ func TestPlans(t *testing.T) {
 			"SELECT id, ledger.xmin::text, ledger.id::text FROM billing.ledger", 2},
 		{"unqualified not allowed", "SELECT id FROM ledger", Untracked, "", 0},
 		{"aggregate", "SELECT count(*) FROM accounts", AggRead,
-			"SELECT count(*), (SELECT COALESCE(json_agg(json_build_array(accounts.xmin::text, accounts.id::text)), '[]'::pg_catalog.json) FROM accounts)::text FROM accounts", 1},
+			"SELECT count(*), (SELECT COALESCE(json_agg(json_build_array(accounts.xmin::text, accounts.id::text)), '[]'::pg_catalog.json) FROM accounts)::text, pg_current_snapshot()::text FROM accounts", 2},
 		{"aggregate with where and alias", "SELECT sum(balance) FROM accounts a WHERE a.id > $1", AggRead,
-			"SELECT sum(balance), (SELECT COALESCE(json_agg(json_build_array(a.xmin::text, a.id::text)), '[]'::pg_catalog.json) FROM accounts a WHERE a.id > $1)::text FROM accounts a WHERE a.id > $1", 1},
+			"SELECT sum(balance), (SELECT COALESCE(json_agg(json_build_array(a.xmin::text, a.id::text)), '[]'::pg_catalog.json) FROM accounts a WHERE a.id > $1)::text, pg_current_snapshot()::text FROM accounts a WHERE a.id > $1", 2},
 		{"aggregate composite key", "SELECT count(*) FROM seats WHERE show_id = 1", AggRead,
-			"SELECT count(*), (SELECT COALESCE(json_agg(json_build_array(seats.xmin::text, seats.show_id::text, seats.seat_no::text)), '[]'::pg_catalog.json) FROM seats WHERE show_id = 1)::text FROM seats WHERE show_id = 1", 1},
+			"SELECT count(*), (SELECT COALESCE(json_agg(json_build_array(seats.xmin::text, seats.show_id::text, seats.seat_no::text)), '[]'::pg_catalog.json) FROM seats WHERE show_id = 1)::text, pg_current_snapshot()::text FROM seats WHERE show_id = 1", 2},
 		{"aggregate with filter", "SELECT count(*) FILTER (WHERE balance > 0) FROM accounts", Untracked, "", 0},
 		{"aggregate over a join", "SELECT count(*) FROM accounts a JOIN seats s ON s.show_id = a.id", Untracked, "", 0},
 		{"aggregate with volatile where", "SELECT count(*) FROM accounts WHERE random() < 0.5", Untracked, "", 0},
@@ -156,11 +157,113 @@ func TestHiddenColumnsHaveUniqueNames(t *testing.T) {
 // changed.
 func TestAggregateCap(t *testing.T) {
 	p := MakeWith("SELECT count(*) FROM accounts WHERE balance > $1", cat, Options{MaxAggRows: 3})
-	want := "SELECT count(*), (SELECT COALESCE(json_agg(_isowatch_rows.r), '[]'::pg_catalog.json) FROM (SELECT json_build_array(accounts.xmin::text, accounts.id::text) AS r FROM accounts WHERE balance > $1 LIMIT 3) _isowatch_rows)::text AS __isowatch_0 FROM accounts WHERE balance > $1"
-	if p.Kind != AggRead || p.Hidden != 1 || p.SQL != want {
+	want := "SELECT count(*), (SELECT COALESCE(json_agg(_isowatch_rows.r), '[]'::pg_catalog.json) FROM (SELECT json_build_array(accounts.xmin::text, accounts.id::text) AS r FROM accounts WHERE balance > $1 LIMIT 3) _isowatch_rows)::text AS __isowatch_0, pg_current_snapshot()::text AS __isowatch_1 FROM accounts WHERE balance > $1"
+	if p.Kind != AggRead || p.Hidden != 2 || p.SQL != want {
 		t.Fatalf("got kind %v hidden %d\n %s\nwant\n %s", p.Kind, p.Hidden, p.SQL, want)
 	}
 	if p := MakeWith("SELECT count(*) FROM accounts", cat, Options{}); strings.Contains(p.SQL, "LIMIT") {
 		t.Fatalf("no cap asked, got %s", p.SQL)
+	}
+}
+
+// Tables for the condition tests, with their columns, like Gitea's.
+var condCat = fakeCatalog{
+	"public.issue":   {Schema: "public", Name: "issue", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "num_comments", "is_closed"}},
+	"public.comment": {Schema: "public", Name: "comment", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "issue_id", "type", "created"}},
+	"public.notes":   {Schema: "public", Name: "notes", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "owner"}, RowSecurity: true},
+	"public.nocols":  {Schema: "public", Name: "nocols", PK: []string{"id"}, Unqualified: true},
+}
+
+// An aggregate subquery in an UPDATE becomes a read by condition when it
+// means the same rows in every session; otherwise the UPDATE is tracked
+// as a plain write, as before.
+func TestConditions(t *testing.T) {
+	cases := []struct {
+		name   string
+		sql    string
+		text   []string // condition texts, in order; "" means the rows are kept but not as a condition
+		params [][]int
+		hidden int
+	}{
+		{"gitea comment count",
+			`UPDATE "issue" SET "num_comments"=(SELECT count(*) FROM "comment" WHERE "issue_id"=$1 AND "type" IN ($2,$3)) WHERE "id"=$4`,
+			[]string{"SELECT 1 FROM comment WHERE issue_id = $1 AND type IN ($2, $3)"}, [][]int{{1, 2, 3}}, 6},
+		{"parameters numbered in order",
+			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE type = $3 AND issue_id = $1) WHERE id = $1`,
+			[]string{"SELECT 1 FROM comment WHERE type = $1 AND issue_id = $2"}, [][]int{{3, 1}}, 6},
+		{"qualified by its own alias",
+			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment c WHERE c.issue_id = 5) WHERE id = 5`,
+			[]string{"SELECT 1 FROM comment c WHERE c.issue_id = 5"}, [][]int{nil}, 6},
+		{"inside an expression",
+			`UPDATE issue SET num_comments = coalesce((SELECT max(id) FROM comment WHERE issue_id = $1), 0) + 1 WHERE id = $1`,
+			[]string{"SELECT 1 FROM comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
+		{"two subqueries",
+			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1), is_closed = (SELECT count(*) FROM comment WHERE issue_id = $1 AND type = 2) > 0 WHERE id = $1`,
+			[]string{"SELECT 1 FROM comment WHERE issue_id = $1", "SELECT 1 FROM comment WHERE issue_id = $1 AND type = 2"}, [][]int{{1}, {1}}, 7},
+		{"in a delete condition",
+			`DELETE FROM issue WHERE id = $1 AND (SELECT count(*) FROM comment WHERE issue_id = $1) = 0`,
+			[]string{"SELECT 1 FROM comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
+		{"correlated by name", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE comment.issue_id = issue.id) WHERE id = $1`, nil, nil, 4},
+		{"correlated by a bare outer column", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = num_comments) WHERE id = $1`, nil, nil, 4},
+		{"columns not known", `UPDATE issue SET num_comments = (SELECT count(*) FROM nocols WHERE id > 1) WHERE id = $1`, nil, nil, 4},
+		{"now", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE created > now()) WHERE id = $1`, nil, nil, 4},
+		{"current_date", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE created > CURRENT_DATE) WHERE id = $1`, nil, nil, 4},
+		{"date cast", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE created > 'today'::date) WHERE id = $1`, nil, nil, 4},
+		{"nested subquery", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id IN (SELECT id FROM issue)) WHERE id = $1`, nil, nil, 4},
+		{"row level security", `UPDATE issue SET num_comments = (SELECT count(*) FROM notes WHERE owner = $1) WHERE id = $1`, nil, nil, 4},
+		{"not an aggregate", `UPDATE issue SET num_comments = (SELECT type FROM comment WHERE id = $1) WHERE id = $1`, nil, nil, 4},
+		{"limit", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1 LIMIT 1) WHERE id = $1`, nil, nil, 4},
+		{"unknown function", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE my_func(type)) WHERE id = $1`, nil, nil, 4},
+		{"immutable function", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE lower(type) = $2) WHERE id = $1`,
+			[]string{"SELECT 1 FROM comment WHERE lower(type) = $1"}, [][]int{{2}}, 6},
+
+		{"select count", `SELECT count(*) FROM comment WHERE issue_id = $1`, []string{"SELECT 1 FROM comment WHERE issue_id = $1"}, [][]int{{1}}, 2},
+		{"select count with now", `SELECT count(*) FROM comment WHERE created > now()`, []string{""}, [][]int{nil}, 1},
+		{"select count with row level security", `SELECT count(*) FROM notes`, []string{""}, [][]int{nil}, 1},
+		{"select count of all rows", `SELECT count(*) FROM comment`, []string{"SELECT 1 FROM comment"}, [][]int{nil}, 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := Make(c.sql, condCat)
+			if p.Kind != Write && p.Kind != AggRead {
+				t.Fatalf("kind = %v (reason %q)", p.Kind, p.Reason)
+			}
+			if p.Hidden != c.hidden {
+				t.Fatalf("hidden = %d, want %d\n%s", p.Hidden, c.hidden, p.SQL)
+			}
+			if len(p.Preds) != len(c.text) {
+				t.Fatalf("%d conditions, want %d\n%s", len(p.Preds), len(c.text), p.SQL)
+			}
+			snap := false
+			for i, pr := range p.Preds {
+				if pr.Text != c.text[i] {
+					t.Fatalf("condition %d:\n got  %q\n want %q", i, pr.Text, c.text[i])
+				}
+				if fmt.Sprint(pr.Params) != fmt.Sprint(c.params[i]) {
+					t.Fatalf("condition %d params %v, want %v", i, pr.Params, c.params[i])
+				}
+				if !strings.Contains(p.SQL, hiddenName(pr.Col)) {
+					t.Fatalf("no column %s in %s", hiddenName(pr.Col), p.SQL)
+				}
+				snap = snap || pr.Text != ""
+			}
+			if snap != (p.Snap > 0) {
+				t.Fatalf("snap column %d, conditions %v", p.Snap, c.text)
+			}
+			if p.Snap > 0 && !strings.Contains(p.SQL, "pg_current_snapshot()::text AS "+hiddenName(p.Snap-1)) {
+				t.Fatalf("snapshot is not column %d: %s", p.Snap-1, p.SQL)
+			}
+		})
+	}
+}
+
+// The rows of the subquery are listed by a copy of it in RETURNING, so
+// they come from the same snapshot as the value the UPDATE wrote.
+func TestConditionSQL(t *testing.T) {
+	p := Make(`UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1) WHERE id = $1`, condCat)
+	want := "UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1) WHERE id = $1 RETURNING old.xmin::text, old.id::text, new.xmin::text, new.id::text, " +
+		"(SELECT COALESCE(json_agg(json_build_array(comment.xmin::text, comment.id::text)), '[]'::pg_catalog.json) FROM comment WHERE issue_id = $1)::text, pg_current_snapshot()::text"
+	if got := hiddenAlias.ReplaceAllString(p.SQL, ""); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }

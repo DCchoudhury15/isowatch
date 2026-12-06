@@ -21,7 +21,10 @@ type Recorder struct {
 }
 
 // Stmt identifies one run of a tracked statement within a Recorder.
-type Stmt struct{ n, q int }
+type Stmt struct {
+	n, q int
+	pids []string
+}
 
 // NewRecorder starts recording a transaction. Its isolation level is the
 // server default until the caller changes Txn().Isolation.
@@ -55,10 +58,29 @@ func (m *Monitor) DefaultIsolation() string { return m.defaultIso }
 func (r *Recorder) Txn() *history.Txn { return &r.t.txn }
 
 // Statement starts one run of a tracked statement (a Read, AggRead or Write
-// plan). original is the SQL the app sent, before rewriting.
+// plan). original is the SQL the app sent, before rewriting. Use
+// StatementArgs when the statement has parameters.
 func (r *Recorder) Statement(original string, p *rewrite.Plan) Stmt {
+	return r.statement(original, p, noArgs)
+}
+
+// StatementArgs is Statement for a statement with parameters. args[i] is
+// the value of $i+1 as sent to PostgreSQL, nil for NULL. Equal values must
+// give equal bytes, so include anything that changes their meaning, like
+// the format code of the wire protocol. The values name the statement's
+// reads by condition (see rewrite.Pred); they are hashed, never stored.
+func (r *Recorder) StatementArgs(original string, p *rewrite.Plan, args [][]byte) Stmt {
+	return r.statement(original, p, func(n int) ([]byte, bool) {
+		if n < 1 || n > len(args) {
+			return nil, false
+		}
+		return args[n-1], true
+	})
+}
+
+func (r *Recorder) statement(original string, p *rewrite.Plan, arg func(int) ([]byte, bool)) Stmt {
 	r.t.m.tracked.Add(1)
-	s := Stmt{n: r.t.stmt, q: r.t.queryIndex(original, p.Normalized)}
+	s := Stmt{n: r.t.stmt, q: r.t.queryIndex(original, p.Normalized), pids: predIDs(p, arg)}
 	r.t.stmt++
 	return s
 }
@@ -69,7 +91,7 @@ func (r *Recorder) Row(p *rewrite.Plan, s Stmt, hidden [][]byte) {
 	if len(hidden) != p.Hidden {
 		return
 	}
-	r.t.record(p, s.n, s.q, hidden)
+	r.t.record(p, s.n, s.q, hidden, s.pids)
 }
 
 // Done updates the savepoint bookkeeping after a Savepoint, Release or
@@ -80,6 +102,20 @@ func (r *Recorder) Done(p *rewrite.Plan) {
 	case rewrite.Savepoint, rewrite.Release, rewrite.RollbackTo:
 		r.t.after(p)
 	}
+}
+
+// NeedsArgs reports whether a plan has reads by condition whose names
+// depend on parameter values, so the caller should use StatementArgs.
+func NeedsArgs(p *rewrite.Plan) bool {
+	if p.Snap == 0 {
+		return false
+	}
+	for _, pr := range p.Preds {
+		if len(pr.Params) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Empty reports whether nothing was recorded yet.

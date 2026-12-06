@@ -33,7 +33,7 @@ func randTxn(rng *rand.Rand) *Txn {
 	}
 	t := &Txn{}
 	for i := rng.Intn(4); i > 0; i-- {
-		t.Reads = append(t.Reads, Read{Table: randString(rng), Key: randString(rng), Xmin: u32(), Stmt: rng.Intn(1000), Q: rng.Intn(10)})
+		t.Reads = append(t.Reads, Read{Table: randString(rng), Key: randString(rng), Xmin: u32(), Stmt: rng.Intn(1000), Q: rng.Intn(10), P: int32(rng.Intn(3))})
 	}
 	for i := rng.Intn(4); i > 0; i-- {
 		t.Writes = append(t.Writes, Write{Table: randString(rng), OldKey: randString(rng), OldXmin: u32(),
@@ -42,7 +42,20 @@ func randTxn(rng *rand.Rand) *Txn {
 	for i := rng.Intn(3); i > 0; i-- {
 		t.Statements = append(t.Statements, randString(rng))
 	}
+	for i := rng.Intn(3); i > 0; i-- {
+		p := PredRead{Stmt: rng.Intn(1000), Q: rng.Intn(10), Table: randString(rng), Pred: randString(rng), Snap: randString(rng)}
+		for j := rng.Intn(3); j > 0; j-- {
+			p.Own = append(p.Own, Version{Table: randString(rng), Key: randString(rng), Xmin: u32()})
+		}
+		t.Preds = append(t.Preds, p)
+	}
 	return t
+}
+
+// same reports whether a decoded transaction holds what payload p holds.
+func same(got *Txn, p payload) bool {
+	return reflect.DeepEqual(got.Reads, p.Reads) && reflect.DeepEqual(got.Writes, p.Writes) &&
+		reflect.DeepEqual(got.Statements, p.Statements) && reflect.DeepEqual(got.Preds, p.Preds)
 }
 
 // The fast encoder writes exactly the bytes encoding/json writes, so a
@@ -51,7 +64,7 @@ func TestEncodeMatchesEncodingJSON(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for i := 0; i < 5000; i++ {
 		x := randTxn(rng)
-		want, err := json.Marshal(payload{Reads: x.Reads, Writes: x.Writes, Statements: x.Statements})
+		want, err := json.Marshal(payload{Reads: x.Reads, Writes: x.Writes, Statements: x.Statements, Preds: x.Preds})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,8 +92,8 @@ func sameAsSlow(t *testing.T, s string) {
 	if err != nil {
 		t.Fatalf("fast path took %q, but encoding/json rejects it: %v", s, err)
 	}
-	if !reflect.DeepEqual(got.Reads, want.Reads) || !reflect.DeepEqual(got.Writes, want.Writes) || !reflect.DeepEqual(got.Statements, want.Statements) {
-		t.Fatalf("fast path differs for %q:\n got  %+v %+v %q\n want %+v %+v %q", s, got.Reads, got.Writes, got.Statements, want.Reads, want.Writes, want.Statements)
+	if !same(&got, want) {
+		t.Fatalf("fast path differs for %q:\n got  %+v %+v %q %+v\n want %+v %+v %q %+v", s, got.Reads, got.Writes, got.Statements, got.Preds, want.Reads, want.Writes, want.Statements, want.Preds)
 	}
 }
 
@@ -131,6 +144,18 @@ var oddHistories = []string{
 	`{"q":["a"]`,
 	`[]`,
 	``,
+	`{"p":[]}`,
+	`{"p":null}`,
+	`{"p":[{}]}`,
+	`{"p":[{"s":1,"q":0,"t":"a","h":"x","n":"5:9:6,7","o":[]}]}`,
+	`{"p":[{"s":1,"q":0,"t":"a","h":"x","n":"5:9:","o":[{"t":"a","k":"1","x":6}]}],"p":[]}`,
+	`{"p":[{"o":null}]}`,
+	`{"p":[{"o":[{"t":"a","x":-1}]}]}`,
+	`{"p":[{"H":"x"}]}`,
+	`{"r":[{"t":"a","k":"1","x":5,"s":0,"q":0,"p":0}]}`,
+	`{"r":[{"t":"a","k":"1","x":5,"s":0,"q":0,"p":2}]}`,
+	`{"r":[{"t":"a","k":"1","x":5,"s":0,"q":0,"p":-2}]}`,
+	`{"r":[{"t":"a","k":"1","x":5,"s":0,"q":0,"p":2147483648}]}`,
 }
 
 // plainRun checks 8 bytes at a time. It must agree with a byte by byte
@@ -171,7 +196,7 @@ func TestDecodeOddInputs(t *testing.T) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("%q: DecodeHistory error %v, encoding/json error %v", s, gotErr, wantErr)
 		}
-		if gotErr == nil && (!reflect.DeepEqual(got.Reads, want.Reads) || !reflect.DeepEqual(got.Writes, want.Writes) || !reflect.DeepEqual(got.Statements, want.Statements)) {
+		if gotErr == nil && !same(&got, want) {
 			t.Fatalf("%q: DecodeHistory differs from encoding/json", s)
 		}
 	}

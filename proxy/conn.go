@@ -39,6 +39,10 @@ func (i *stmtInfo) tracked() bool {
 // the server side.
 type portal struct {
 	info *stmtInfo
+	// Parameter values from Bind, when the plan's reads by condition
+	// need them (see capture.Recorder.StatementArgs).
+	args   [][]byte
+	argsOK bool
 
 	started bool
 	rec     *capture.Recorder

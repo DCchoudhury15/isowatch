@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/binary"
 
+	"github.com/DCchoudhury15/isowatch/capture"
 	"github.com/DCchoudhury15/isowatch/capture/rewrite"
 )
 
@@ -226,7 +227,13 @@ func (c *conn) bind(body []byte) error {
 		// close them should not make this map grow forever.
 		c.portals = map[string]*portal{}
 	}
-	c.portals[portalName] = &portal{info: info}
+	pt := &portal{info: info}
+	if info.tracked() && capture.NeedsArgs(info.plan) {
+		// The values name the statement's reads by condition. Unknown
+		// values only mean those reads are recorded as plain reads.
+		pt.args, pt.argsOK = bindParams(body)
+	}
+	c.portals[portalName] = pt
 	if info.tracked() && info.plan.Hidden > 0 {
 		if out, ok := addResultFormats(body, info.plan.Hidden); ok {
 			return writeMsg(c.sw, 'B', out)
@@ -282,6 +289,69 @@ func (c *conn) closeMsg(body []byte) error {
 	}
 	c.q.push(e)
 	return writeMsg(c.sw, 'C', body)
+}
+
+// bindParams returns the parameter values of a Bind message. Each value
+// starts with its format code (0 text, 1 binary), so the same value sent
+// in the two formats is never taken as equal. NULL is nil. ok is false if
+// the message cannot be read.
+func bindParams(body []byte) ([][]byte, bool) {
+	_, rest, err := cstring(body)
+	if err != nil {
+		return nil, false
+	}
+	_, rest, err = cstring(rest)
+	if err != nil {
+		return nil, false
+	}
+	pos := len(body) - len(rest)
+	u16 := func() (int, bool) {
+		if pos+2 > len(body) {
+			return 0, false
+		}
+		v := int(binary.BigEndian.Uint16(body[pos:]))
+		pos += 2
+		return v, true
+	}
+	nf, ok := u16()
+	if !ok || pos+2*nf > len(body) {
+		return nil, false
+	}
+	formats := make([]byte, nf)
+	for i := range formats {
+		formats[i] = byte(binary.BigEndian.Uint16(body[pos:]))
+		pos += 2
+	}
+	np, ok := u16()
+	if !ok || (nf > 1 && nf != np) {
+		return nil, false
+	}
+	out := make([][]byte, np)
+	for i := 0; i < np; i++ {
+		if pos+4 > len(body) {
+			return nil, false
+		}
+		l := int(int32(binary.BigEndian.Uint32(body[pos:])))
+		pos += 4
+		if l < 0 {
+			continue // NULL
+		}
+		if pos+l > len(body) {
+			return nil, false
+		}
+		var f byte
+		switch nf {
+		case 0:
+		case 1:
+			f = formats[0]
+		default:
+			f = formats[i]
+		}
+		v := make([]byte, 0, 1+l)
+		out[i] = append(append(v, f), body[pos:pos+l]...)
+		pos += l
+	}
+	return out, true
 }
 
 // addResultFormats adds a text format code for each hidden column to a

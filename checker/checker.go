@@ -37,6 +37,10 @@ const (
 	WW EdgeKind = "ww"
 	WR EdgeKind = "wr"
 	RW EdgeKind = "rw"
+	// PRW: A read rows chosen by a condition (for example a count) and
+	// could not see a row B was writing that matches it. Edge.Version is
+	// the row A missed. See pred.go.
+	PRW EdgeKind = "rw-pred"
 )
 
 // GroupMode decides what one node in the graph stands for.
@@ -89,12 +93,13 @@ type Edge struct {
 }
 
 // kinds lists the edge kinds in the order an edgeSet prefers them.
-var kinds = [3]EdgeKind{WW, WR, RW}
+var kinds = [4]EdgeKind{WW, WR, RW, PRW}
 
 const (
 	kWW = iota
 	kWR
 	kRW
+	kPRW
 )
 
 // iedge is an edge inside the checker: node positions, the kind's index in
@@ -106,23 +111,46 @@ type iedge struct {
 }
 
 // edgeSet holds the edges from one node to another, at most one per kind.
+//
+// An rw-pred edge shares the version slot of the rw edge: it keeps its
+// version there only while there is no rw edge, because best never picks
+// it then. That keeps an edgeSet at 32 bytes; nodes hold a few inline.
 type edgeSet struct {
-	has [3]bool
+	has [4]bool
 	vk  [3]vid
 }
 
+// slot is the index in vk of an edge kind.
+func slot(kind int) int { return min(kind, kRW) }
+
 // best picks one edge between two nodes. It prefers ww, then wr, then rw,
-// so a cycle is labelled with the most specific anomaly.
+// then rw by condition, so a cycle is labelled with the most specific
+// anomaly.
 func (s *edgeSet) best(from, to int32) iedge {
 	for i := range kinds {
 		if s.has[i] {
-			return iedge{from: from, to: to, kind: uint8(i), vk: s.vk[i]}
+			return iedge{from: from, to: to, kind: uint8(i), vk: s.vk[slot(i)]}
 		}
 	}
 	return iedge{}
 }
 
-func (s *edgeSet) empty() bool { return !s.has[0] && !s.has[1] && !s.has[2] }
+// keepOnly drops the edges whose version is not in still. An rw-pred edge
+// whose version was taken over by an rw edge that is now gone no longer
+// knows its version, so it goes too: that can only hide an anomaly.
+func (s *edgeSet) keepOnly(still map[vid]bool) {
+	hadRW := s.has[kRW]
+	for j := range s.vk {
+		if s.has[j] && !still[s.vk[j]] {
+			s.has[j] = false
+		}
+	}
+	if s.has[kPRW] && (hadRW && !s.has[kRW] || !hadRW && !still[s.vk[kRW]]) {
+		s.has[kPRW] = false
+	}
+}
+
+func (s *edgeSet) empty() bool { return s.has == [4]bool{} }
 
 // Stats are running counters.
 type Stats struct {
@@ -150,6 +178,11 @@ type Checker struct {
 	vers    map[vid]int32
 	vslab   slab[verRec]
 	rsets   slab[listSet[int32]] // readers of versions with more than two
+	predIDs map[predKey]int32    // conditions, see pred.go
+	preds   slab[predRec]
+	tpreds  map[int32][]cpred    // reads by condition of each transaction that has some
+	vpreds  map[vid]int32        // conditions known to match a version: a position in preds, or minus one in psets
+	psets   slab[listSet[int32]] // conditions of versions with more than one
 
 	lastTable   string // the last table name looked up, and its number
 	lastTableID uint32
@@ -163,6 +196,8 @@ type Checker struct {
 	visits     int64  // nodes visited by cycle searches so far (for tests)
 	epoch      uint32 // marks nodes seen by the current search
 	idBuf      []byte
+	cur        int32   // the node of the transaction being added
+	others     []int32 // readers of new edges between two other nodes, see Add
 }
 
 // New returns a Checker.
@@ -181,6 +216,9 @@ func New(opts Options) *Checker {
 		rowIDs:   map[rowKey]uint32{},
 		nodeIDs:  map[string]int32{},
 		vers:     map[vid]int32{},
+		predIDs:  map[predKey]int32{},
+		tpreds:   map[int32][]cpred{},
+		vpreds:   map[vid]int32{},
 		reported: map[string]time.Time{},
 	}
 }
@@ -235,6 +273,7 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 
 	c.stats.Txns++
 	ni := c.nodeFor(t)
+	c.cur = ni
 	ti := c.newTxn(t, ni)
 	c.addToNode(ni, ti)
 	tr := c.txnAt(ti) // no transaction is added until Add returns
@@ -254,6 +293,9 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 		if v.writer.txn == 0 {
 			v.writer = wref{ti, int32(i)}
 			c.nodeAt(ni).vers = append(c.nodeAt(ni).vers, k)
+			if len(c.vpreds) > 0 {
+				c.writerArrived(k, v.writer)
+			}
 		}
 		if o := c.nodeOf(v.over); o != 0 && o != ni {
 			c.addEdge(ni, o, kWW, k)
@@ -311,12 +353,31 @@ func (c *Checker) Add(t *history.Txn) []Anomaly {
 			}
 		})
 	}
+
+	// 4. Reads by condition: who wrote rows they could not see.
+	if len(t.Preds) > 0 {
+		c.addPreds(ti)
+	}
 	c.lost.add(c, ti)
 
-	// 4. Every new edge touches this node, so every new cycle passes
-	// through it. Look for the shortest cycle through each neighbor.
+	// 5. Almost every new edge touches this node, so every new cycle
+	// through those passes through it. Look for the shortest cycle through
+	// each neighbor. A read by condition can also show that one earlier
+	// transaction missed another's row (see pred.go); cycles through such
+	// an edge pass through its reader, so search from there too.
 	var found []Anomaly
-	for _, cyc := range c.cyclesThrough(ni) {
+	cycles := c.cyclesThrough(ni)
+	if len(c.others) > 0 {
+		starts := []int32{ni}
+		for _, x := range c.others {
+			if !contains32(starts, x) {
+				starts = append(starts, x)
+				cycles = append(cycles, c.cyclesThrough(x)...)
+			}
+		}
+		c.others = c.others[:0]
+	}
+	for _, cyc := range cycles {
 		if _, seen := c.reported[cyc.key]; seen {
 			continue
 		}
@@ -366,6 +427,15 @@ func tableMatches(list []string, qualified string) bool {
 	return false
 }
 
+func contains32(xs []int32, x int32) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
 func contains(xs []string, s string) bool {
 	for _, x := range xs {
 		if x == s {
@@ -375,9 +445,10 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-func (c *Checker) addEdge(from, to int32, kind uint8, k vid) {
+// addEdge adds an edge and reports whether it is new.
+func (c *Checker) addEdge(from, to int32, kind uint8, k vid) bool {
 	if from == to {
-		return
+		return false
 	}
 	fn := c.nodeAt(from)
 	s := fn.out.ptr(to)
@@ -386,11 +457,15 @@ func (c *Checker) addEdge(from, to int32, kind uint8, k vid) {
 		s = &fn.out.vals[len(fn.out.vals)-1]
 	}
 	if s.has[kind] {
-		return
+		return false
 	}
-	s.has[kind], s.vk[kind] = true, k
+	if kind != kPRW || !s.has[kRW] {
+		s.vk[slot(int(kind))] = k
+	}
+	s.has[kind] = true
 	c.nodeAt(to).in.put(from)
 	c.stats.Edges++
+	return true
 }
 
 // edge turns an internal edge into an Edge.
@@ -614,6 +689,9 @@ func (c *Checker) removeNode(ni int32) {
 	}
 	for _, ti := range n.txns {
 		c.lost.remove(c, ti)
+		if len(c.tpreds) > 0 {
+			c.removePreds(ti)
+		}
 	}
 	for _, ti := range n.txns {
 		c.freeTxn(ti)
@@ -630,6 +708,9 @@ func (c *Checker) unindex(k vid, ni int32) {
 	v := c.verAt(vi)
 	if c.nodeOf(v.writer) == ni {
 		v.writer = wref{}
+		if len(c.vpreds) > 0 {
+			c.writerGone(k)
+		}
 	}
 	if c.nodeOf(v.over) == ni {
 		v.over = wref{}
@@ -654,6 +735,9 @@ func (c *Checker) removeTxns(ni int32, goneList []int32) {
 	for _, ti := range n.txns {
 		if gone[ti] {
 			c.lost.remove(c, ti)
+			if len(c.tpreds) > 0 {
+				c.removePreds(ti)
+			}
 			if n.xids != nil {
 				c.addXids(ni, ti, -1)
 			}
@@ -697,6 +781,9 @@ func (c *Checker) removeTxns(ni int32, goneList []int32) {
 		v := c.verAt(vi)
 		if c.nodeOf(v.writer) == ni && gone[v.writer.txn] {
 			v.writer = wref{}
+			if len(c.vpreds) > 0 {
+				c.writerGone(k)
+			}
 		}
 		if c.nodeOf(v.over) == ni && gone[v.over.txn] {
 			v.over = wref{}
@@ -709,11 +796,7 @@ func (c *Checker) removeTxns(ni int32, goneList []int32) {
 	for i := n.out.len() - 1; i >= 0; i-- {
 		to := n.out.keys[i]
 		s := &n.out.vals[i]
-		for j := range s.has {
-			if s.has[j] && !still[s.vk[j]] {
-				s.has[j] = false
-			}
-		}
+		s.keepOnly(still)
 		if s.empty() {
 			n.out.del(to)
 			c.nodeAt(to).in.del(ni)
@@ -724,11 +807,7 @@ func (c *Checker) removeTxns(ni int32, goneList []int32) {
 		fn := c.nodeAt(from)
 		s := fn.out.ptr(ni)
 		if s != nil {
-			for j := range s.has {
-				if s.has[j] && !still[s.vk[j]] {
-					s.has[j] = false
-				}
-			}
+			s.keepOnly(still)
 		}
 		if s == nil || s.empty() {
 			fn.out.del(ni)

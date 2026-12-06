@@ -266,7 +266,11 @@ func (c *conn) start(pt *portal) {
 	pt.started = true
 	if rec := c.recorder(); rec != nil {
 		pt.rec = rec
-		pt.stmt = rec.Statement(pt.info.original, pt.info.plan)
+		if pt.argsOK {
+			pt.stmt = rec.StatementArgs(pt.info.original, pt.info.plan, pt.args)
+		} else {
+			pt.stmt = rec.Statement(pt.info.original, pt.info.plan)
+		}
 	}
 }
 

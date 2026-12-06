@@ -821,3 +821,65 @@ func (c plainConn) Close() error                          { return c.c.Close() }
 func (c plainConn) Begin() (driver.Tx, error) {
 	return c.c.(driver.ConnBeginTx).BeginTx(context.Background(), driver.TxOptions{})
 }
+
+// The Gitea stale count through database/sql, as plain statements and as
+// prepared ones: the parameter values reach the condition names, so both
+// counts name the same condition and the race is found.
+func TestSQLStaleCount(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepared=%v", prepared), func(t *testing.T) {
+			pool := testPool(t)
+			issue, comment := countTables(t, pool)
+			m, col := monitor(t, pool, issue, comment)
+			_, db := sqlDBs(t, m)
+			ctx := context.Background()
+			add := fmt.Sprintf("INSERT INTO %s (issue_id, body) VALUES ($1, 'hi')", comment)
+			recount := fmt.Sprintf("UPDATE %s SET num_comments = (SELECT count(*) FROM %s WHERE issue_id = $1) WHERE id = $1", issue, comment)
+			exec := func(tx *sql.Tx, q string) error {
+				if !prepared {
+					_, err := tx.ExecContext(ctx, q, int64(1))
+					return err
+				}
+				st, err := tx.PrepareContext(ctx, q)
+				if err != nil {
+					return err
+				}
+				defer st.Close()
+				_, err = st.ExecContext(ctx, int64(1))
+				return err
+			}
+			a, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tx := range []*sql.Tx{a, b} {
+				if err := exec(tx, add); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := exec(a, recount); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- exec(b, recount) }()
+			waitForLockWait(t, pool, issue)
+			if err := a.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			got := col.all()
+			if len(got) != 1 || got[0].Kind != checker.GSingle || !got[0].Phantom {
+				t.Fatalf("want one stale count, got %+v", got)
+			}
+		})
+	}
+}

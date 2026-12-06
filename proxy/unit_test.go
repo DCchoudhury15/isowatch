@@ -217,3 +217,47 @@ func TestComments(t *testing.T) {
 		t.Fatalf("a broken traceparent must be ignored: %+v", m)
 	}
 }
+
+// bind builds a Bind message with the given parameter format codes and
+// values (nil is NULL).
+func bind(formats []int, vals ...[]byte) []byte {
+	b := []byte("p\x00s\x00")
+	b = append(b, u16(len(formats))...)
+	for _, f := range formats {
+		b = append(b, u16(f)...)
+	}
+	b = append(b, u16(len(vals))...)
+	for _, v := range vals {
+		if v == nil {
+			b = append(b, u32(-1&0xffffffff)...)
+			continue
+		}
+		b = append(b, u32(len(v))...)
+		b = append(b, v...)
+	}
+	return append(b, u16(0)...)
+}
+
+func TestBindParams(t *testing.T) {
+	got, ok := bindParams(bind(nil, []byte("12"), nil, []byte{}))
+	if !ok || len(got) != 3 || string(got[0]) != "\x0012" || got[1] != nil || string(got[2]) != "\x00" {
+		t.Fatalf("text: %q %v", got, ok)
+	}
+	got, ok = bindParams(bind([]int{1}, []byte{0, 0, 0, 12}, []byte("a")))
+	if !ok || string(got[0]) != "\x01\x00\x00\x00\x0c" || string(got[1]) != "\x01a" {
+		t.Fatalf("one code for all: %q %v", got, ok)
+	}
+	got, ok = bindParams(bind([]int{0, 1}, []byte("12"), []byte("12")))
+	if !ok || string(got[0]) == string(got[1]) {
+		t.Fatalf("text and binary must differ: %q %v", got, ok)
+	}
+	for _, bad := range [][]byte{
+		[]byte("p\x00"),
+		bind([]int{0, 1, 0}, []byte("1"), []byte("2")),
+		bind(nil, []byte("12"))[:10],
+	} {
+		if _, ok := bindParams(bad); ok {
+			t.Fatalf("%q should not parse", bad)
+		}
+	}
+}

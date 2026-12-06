@@ -24,13 +24,15 @@ const (
 
 // payload is the part of a Txn that travels as one JSON attribute.
 type payload struct {
-	Reads      []Read   `json:"r,omitempty"`
-	Writes     []Write  `json:"w,omitempty"`
-	Statements []string `json:"q,omitempty"`
+	Reads      []Read     `json:"r,omitempty"`
+	Writes     []Write    `json:"w,omitempty"`
+	Statements []string   `json:"q,omitempty"`
+	Preds      []PredRead `json:"p,omitempty"`
 }
 
-// EncodeHistory returns the JSON for the reads, writes and statements. The
-// bytes are the same as encoding/json gives for payload; see fastcodec.go.
+// EncodeHistory returns the JSON for the reads, writes, statements and
+// reads by condition. The bytes are the same as encoding/json gives for
+// payload; see fastcodec.go.
 func EncodeHistory(t *Txn) (string, error) {
 	var b strings.Builder
 	b.Grow(historySize(t))
@@ -38,7 +40,8 @@ func EncodeHistory(t *Txn) (string, error) {
 	return b.String(), nil
 }
 
-// DecodeHistory fills the reads, writes and statements of t from JSON.
+// DecodeHistory fills the reads, writes, statements and reads by condition
+// of t from JSON.
 // Strings in t may share memory with s.
 func DecodeHistory(s string, t *Txn) error {
 	if decodeFast(s, t) {
@@ -48,6 +51,6 @@ func DecodeHistory(s string, t *Txn) error {
 	if err := json.Unmarshal([]byte(s), &p); err != nil {
 		return fmt.Errorf("isowatch: bad %s attribute: %w", AttrHistory, err)
 	}
-	t.Reads, t.Writes, t.Statements = p.Reads, p.Writes, p.Statements
+	t.Reads, t.Writes, t.Statements, t.Preds = p.Reads, p.Writes, p.Statements, p.Preds
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -811,5 +812,158 @@ func TestMaxReadsCapsTheHistory(t *testing.T) {
 		if got := m.Stats().ReadsCut; got != 2*c.cut {
 			t.Fatalf("MaxReads %d: ReadsCut = %d, want %d", c.max, got, 2*c.cut)
 		}
+	}
+}
+
+// waitForLockWait waits until a session running a statement on the given
+// table is blocked on a lock. Tests of other packages may use the same
+// server at the same time, so the table name picks this test's session.
+func waitForLockWait(t *testing.T, pool *pgxpool.Pool, table string) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		var n int
+		if err := pool.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0", table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no session ever waited for a lock")
+}
+
+// staleCount runs Gitea's comment path in two transactions at once: add a
+// comment, then UPDATE issue SET num_comments = (SELECT count(*) ...). B's
+// UPDATE waits for A's lock on the issue row. With lockFirst, both lock
+// the issue row before anything else, which is the fix. It returns the
+// stored count and the number of comments.
+func staleCount(t *testing.T, m *Monitor, pool *pgxpool.Pool, issue, comment string, iso pgx.TxIsoLevel, lockFirst bool) (stored, real int, errB error) {
+	t.Helper()
+	ctx := context.Background()
+	add := fmt.Sprintf("INSERT INTO %s (issue_id, body) VALUES ($1, 'hi')", comment)
+	recount := fmt.Sprintf(`UPDATE %s SET num_comments = (SELECT count(*) FROM %s WHERE issue_id = $1) WHERE id = $1`, issue, comment)
+	lock := fmt.Sprintf("SELECT num_comments FROM %s WHERE id = $1 FOR UPDATE", issue)
+	a, err := m.Begin(ctx, pool, pgx.TxOptions{IsoLevel: iso}, WithName("comment"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Begin(ctx, pool, pgx.TxOptions{IsoLevel: iso}, WithName("comment"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lockFirst {
+		if _, err := a.Exec(ctx, lock, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.Exec(ctx, add, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !lockFirst {
+		if _, err := b.Exec(ctx, add, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.Exec(ctx, recount, 1); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		if lockFirst {
+			if _, err := b.Exec(ctx, lock, 1); err != nil {
+				done <- err
+				return
+			}
+			if _, err := b.Exec(ctx, add, 1); err != nil {
+				done <- err
+				return
+			}
+		}
+		_, err := b.Exec(ctx, recount, 1)
+		done <- err
+	}()
+	waitForLockWait(t, pool, issue)
+	if err := a.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if errB = <-done; errB == nil {
+		errB = b.Commit(ctx)
+	} else {
+		_ = b.Rollback(ctx)
+	}
+	if err := pool.QueryRow(ctx, fmt.Sprintf("SELECT num_comments, (SELECT count(*) FROM %s WHERE issue_id = 1) FROM %s WHERE id = 1", comment, issue)).Scan(&stored, &real); err != nil {
+		t.Fatal(err)
+	}
+	return stored, real, errB
+}
+
+func countTables(t *testing.T, pool *pgxpool.Pool) (issue, comment string) {
+	t.Helper()
+	issue = table(t, pool, "id int PRIMARY KEY, num_comments int NOT NULL DEFAULT 0")
+	comment = table(t, pool, "id serial PRIMARY KEY, issue_id int NOT NULL, body text")
+	if _, err := pool.Exec(context.Background(), fmt.Sprintf("INSERT INTO %s VALUES (1, 0)", issue)); err != nil {
+		t.Fatal(err)
+	}
+	return issue, comment
+}
+
+// The Gitea race on a real server: the second count cannot see the first
+// comment, then overwrites the first count. IsoWatch sees it from the
+// counts' snapshots.
+func TestDetectsStaleCount(t *testing.T) {
+	pool := testPool(t)
+	issue, comment := countTables(t, pool)
+	m, col := monitor(t, pool, issue, comment)
+	stored, real, errB := staleCount(t, m, pool, issue, comment, pgx.ReadCommitted, false)
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	if stored != 1 || real != 2 {
+		t.Fatalf("the race did not happen: stored %d, comments %d", stored, real)
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.GSingle || !got[0].Phantom || got[0].Unexpected {
+		t.Fatalf("want 1 stale count, got %+v", got)
+	}
+	if want := fmt.Sprintf("Stale value written to public.%s(1)", issue); !strings.HasPrefix(got[0].Summary, want) {
+		t.Fatalf("summary: %s", got[0].Summary)
+	}
+	if s := m.Stats(); s.Untracked != 0 {
+		t.Fatalf("every statement should be tracked, stats %+v", s)
+	}
+}
+
+// Locking the issue row first makes the two run one after the other: the
+// count is right and IsoWatch stays quiet.
+func TestLockedRecountStaysQuiet(t *testing.T) {
+	pool := testPool(t)
+	issue, comment := countTables(t, pool)
+	m, col := monitor(t, pool, issue, comment)
+	stored, real, errB := staleCount(t, m, pool, issue, comment, pgx.ReadCommitted, true)
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	if stored != 2 || real != 2 {
+		t.Fatalf("stored %d, comments %d", stored, real)
+	}
+	if got := col.all(); len(got) != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// At REPEATABLE READ PostgreSQL rejects the second UPDATE, so nothing is
+// stored wrong and nothing is reported.
+func TestStaleCountRejectedAtRepeatableRead(t *testing.T) {
+	pool := testPool(t)
+	issue, comment := countTables(t, pool)
+	m, col := monitor(t, pool, issue, comment)
+	_, _, errB := staleCount(t, m, pool, issue, comment, pgx.RepeatableRead, false)
+	var pgErr *pgconn.PgError
+	if !errors.As(errB, &pgErr) || pgErr.Code != "40001" {
+		t.Fatalf("want a serialization failure, got %v", errB)
+	}
+	if got := col.all(); len(got) != 0 {
+		t.Fatalf("got %+v", got)
 	}
 }

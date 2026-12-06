@@ -27,6 +27,12 @@ func historySize(t *Txn) int {
 	for _, q := range t.Statements {
 		n += 3 + len(q)
 	}
+	for _, p := range t.Preds {
+		n += 64 + len(p.Table) + len(p.Pred) + len(p.Snap)
+		for _, o := range p.Own {
+			n += 32 + len(o.Table) + len(o.Key)
+		}
+	}
 	return n
 }
 
@@ -49,6 +55,10 @@ func writeHistory(b *strings.Builder, t *Txn) {
 			writeString(b, r.Key)
 			b.WriteString(`,"x":`)
 			uint(uint64(r.Xmin))
+			if r.P != 0 {
+				b.WriteString(`,"p":`)
+				b.Write(strconv.AppendInt(num[:0], int64(r.P), 10))
+			}
 			b.WriteString(`,"s":`)
 			b.Write(strconv.AppendInt(num[:0], int64(r.Stmt), 10))
 			b.WriteString(`,"q":`)
@@ -102,6 +112,44 @@ func writeHistory(b *strings.Builder, t *Txn) {
 			writeString(b, q)
 		}
 		b.WriteByte(']')
+		sep = ","
+	}
+	if len(t.Preds) > 0 {
+		b.WriteString(sep)
+		b.WriteString(`"p":[`)
+		for i, p := range t.Preds {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{"s":`)
+			b.Write(strconv.AppendInt(num[:0], int64(p.Stmt), 10))
+			b.WriteString(`,"q":`)
+			b.Write(strconv.AppendInt(num[:0], int64(p.Q), 10))
+			b.WriteString(`,"t":`)
+			writeString(b, p.Table)
+			b.WriteString(`,"h":`)
+			writeString(b, p.Pred)
+			b.WriteString(`,"n":`)
+			writeString(b, p.Snap)
+			if len(p.Own) > 0 {
+				b.WriteString(`,"o":[`)
+				for j, o := range p.Own {
+					if j > 0 {
+						b.WriteByte(',')
+					}
+					b.WriteString(`{"t":`)
+					writeString(b, o.Table)
+					b.WriteString(`,"k":`)
+					writeString(b, o.Key)
+					b.WriteString(`,"x":`)
+					uint(uint64(o.Xmin))
+					b.WriteByte('}')
+				}
+				b.WriteByte(']')
+			}
+			b.WriteByte('}')
+		}
+		b.WriteByte(']')
 	}
 	b.WriteByte('}')
 }
@@ -129,7 +177,8 @@ func writeString(b *strings.Builder, s string) {
 	b.Write(q)
 }
 
-// decodeFast fills the reads, writes and statements of t from s. It
+// decodeFast fills the reads, writes, statements and reads by condition
+// of t from s. It
 // reports false when s is not in the exact form it handles; the caller
 // then decodes s with encoding/json. Strings without escapes are slices of
 // s, so they cost no copy. A key that appears twice is left to
@@ -139,7 +188,8 @@ func decodeFast(s string, t *Txn) bool {
 	var reads []Read
 	var writes []Write
 	var stmts []string
-	var seen [3]bool
+	var preds []PredRead
+	var seen [4]bool
 	if !d.eat('{') {
 		return false
 	}
@@ -168,6 +218,12 @@ func decodeFast(s string, t *Txn) bool {
 				}
 				seen[2] = true
 				stmts, ok = d.strs()
+			case "p":
+				if seen[3] {
+					return false
+				}
+				seen[3] = true
+				preds, ok = d.preds()
 			default:
 				return false
 			}
@@ -187,7 +243,7 @@ func decodeFast(s string, t *Txn) bool {
 	if d.i != len(d.s) {
 		return false
 	}
-	t.Reads, t.Writes, t.Statements = reads, writes, stmts
+	t.Reads, t.Writes, t.Statements, t.Preds = reads, writes, stmts, preds
 	return true
 }
 
@@ -242,6 +298,8 @@ func (d *decoder) reads() ([]Read, bool) {
 					r.Stmt, ok = d.int()
 				case "q":
 					r.Q, ok = d.int()
+				case "p":
+					r.P, ok = d.i32()
 				default:
 					ok = false
 				}
@@ -320,6 +378,119 @@ func (d *decoder) writes() ([]Write, bool) {
 			}
 		}
 		out = append(out, w)
+		more, ok := d.next(']')
+		if !ok {
+			return nil, false
+		}
+		if !more {
+			return exact(out), true
+		}
+	}
+}
+
+// preds reads the "p" array.
+func (d *decoder) preds() ([]PredRead, bool) {
+	var out []PredRead
+	if !d.eat('[') {
+		return nil, false
+	}
+	if d.eat(']') {
+		return []PredRead{}, true
+	}
+	for {
+		var p PredRead
+		if !d.eat('{') {
+			return nil, false
+		}
+		if !d.eat('}') {
+			for {
+				k, ok := d.str()
+				if !ok || !d.eat(':') {
+					return nil, false
+				}
+				switch k {
+				case "s":
+					p.Stmt, ok = d.int()
+				case "q":
+					p.Q, ok = d.int()
+				case "t":
+					p.Table, ok = d.str()
+				case "h":
+					p.Pred, ok = d.str()
+				case "n":
+					p.Snap, ok = d.str()
+				case "o":
+					p.Own, ok = d.versions()
+				default:
+					ok = false
+				}
+				if !ok {
+					return nil, false
+				}
+				more, ok := d.next('}')
+				if !ok {
+					return nil, false
+				}
+				if !more {
+					break
+				}
+			}
+		}
+		out = append(out, p)
+		more, ok := d.next(']')
+		if !ok {
+			return nil, false
+		}
+		if !more {
+			return exact(out), true
+		}
+	}
+}
+
+// versions reads an array of versions.
+func (d *decoder) versions() ([]Version, bool) {
+	var buf [4]Version
+	out := buf[:0]
+	if !d.eat('[') {
+		return nil, false
+	}
+	if d.eat(']') {
+		return exact(out), true
+	}
+	for {
+		var v Version
+		if !d.eat('{') {
+			return nil, false
+		}
+		if !d.eat('}') {
+			for {
+				k, ok := d.str()
+				if !ok || !d.eat(':') {
+					return nil, false
+				}
+				switch k {
+				case "t":
+					v.Table, ok = d.str()
+				case "k":
+					v.Key, ok = d.str()
+				case "x":
+					v.Xmin, ok = d.u32()
+				default:
+					ok = false
+				}
+				if !ok {
+					return nil, false
+				}
+				more, ok := d.next('}')
+				if !ok {
+					return nil, false
+				}
+				if !more {
+					break
+				}
+			}
+		}
+		out = append(out, v)
 		more, ok := d.next(']')
 		if !ok {
 			return nil, false
@@ -493,6 +664,14 @@ func (d *decoder) u32() (uint32, bool) {
 		return 0, false
 	}
 	return uint32(n), true
+}
+
+func (d *decoder) i32() (int32, bool) {
+	n, ok := d.digits()
+	if !ok || n > 1<<31-1 {
+		return 0, false
+	}
+	return int32(n), true
 }
 
 func (d *decoder) int() (int, bool) {

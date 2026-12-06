@@ -41,6 +41,7 @@ const (
 	WriteSkew  = checker.WriteSkew
 	GSingle    = checker.GSingle
 	G2Item     = checker.G2Item
+	G2         = checker.G2
 )
 
 // defaultWindow keeps every transaction of a normal test run in memory, so
@@ -254,7 +255,7 @@ func (m *Monitor) add(a checker.Anomaly) {
 
 var knownKinds = map[checker.Kind]bool{
 	checker.LostUpdate: true, checker.WriteSkew: true, checker.GSingle: true,
-	checker.G2Item: true, checker.G1c: true, checker.G0: true,
+	checker.G2Item: true, checker.G2: true, checker.G1c: true, checker.G0: true,
 }
 
 // ExpectAnomaly says this test expects IsoWatch to see at least one anomaly
@@ -264,7 +265,7 @@ var knownKinds = map[checker.Kind]bool{
 func (m *Monitor) ExpectAnomaly(kind checker.Kind) {
 	m.t.Helper()
 	if !knownKinds[kind] {
-		m.t.Errorf("isowatchtest: ExpectAnomaly(%q): unknown kind. Use isowatchtest.LostUpdate, WriteSkew, GSingle or G2Item.", kind)
+		m.t.Errorf("isowatchtest: ExpectAnomaly(%q): unknown kind. Use isowatchtest.LostUpdate, WriteSkew, GSingle, G2Item or G2.", kind)
 		return
 	}
 	m.mu.Lock()

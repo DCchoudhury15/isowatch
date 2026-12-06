@@ -23,6 +23,9 @@ const (
 	GSingle Kind = "G-single"
 	// G2Item: a cycle with two or more rw edges.
 	G2Item Kind = "G2-item"
+	// G2: like G2-item, but some rw edge is a read by condition (a
+	// phantom), longer than two transactions.
+	G2 Kind = "G2"
 	// G1c: a cycle of ww and wr edges only. PostgreSQL should never allow it.
 	G1c Kind = "G1c"
 	// G0: a cycle of ww edges only (dirty write). PostgreSQL should never allow it.
@@ -44,6 +47,10 @@ type Anomaly struct {
 	// SkippedVersions is, for a lost update, how many newer versions of the
 	// row the stale writer replaced without ever seeing them. 0 when unknown.
 	SkippedVersions int `json:"skipped_versions,omitempty"`
+	// Phantom is true when a read by condition (for example a count) in
+	// the cycle could not see a row another transaction in it was writing:
+	// an edge of kind rw-pred.
+	Phantom bool `json:"phantom,omitempty"`
 	// Summary is a one line, plain English description.
 	Summary string `json:"summary"`
 	// Steps explain the cycle, two per edge: what each transaction did to
@@ -58,7 +65,7 @@ type Step struct {
 	Trace  string `json:"trace,omitempty"`
 	Txn    string `json:"txn"`
 	Name   string `json:"name,omitempty"`
-	Action string `json:"action"` // "read", "wrote" or "replaced"
+	Action string `json:"action"` // "read", "wrote", "replaced" or "missed"
 	Table  string `json:"table"`
 	Key    string `json:"key"`
 	Xmin   uint32 `json:"xmin"`
@@ -121,8 +128,11 @@ func (c *Checker) describe(cyc []iedge) Anomaly {
 	sameRow := true
 	first := a.Edges[0].Version
 	for _, e := range a.Edges {
-		if e.Kind == RW {
+		if e.Kind == RW || e.Kind == PRW {
 			rw++
+		}
+		if e.Kind == PRW {
+			a.Phantom = true
 		}
 		if e.Kind != WW {
 			allWW = false
@@ -137,7 +147,7 @@ func (c *Checker) describe(cyc []iedge) Anomaly {
 		a.Kind = G0
 	case rw == 0:
 		a.Kind = G1c
-	case sameRow:
+	case sameRow && !a.Phantom:
 		// On a single row, the only way to get a cycle with an rw edge is
 		// for someone to overwrite a version they did not see.
 		a.Kind = LostUpdate
@@ -145,6 +155,8 @@ func (c *Checker) describe(cyc []iedge) Anomaly {
 		a.Kind = GSingle
 	case len(cyc) == 2:
 		a.Kind = WriteSkew
+	case a.Phantom:
+		a.Kind = G2
 	default:
 		a.Kind = G2Item
 	}
@@ -181,6 +193,8 @@ func (c *Checker) stepsFor(e iedge) []Step {
 		fromAct, toAct = "wrote", "replaced"
 	case kRW:
 		fromAct, toAct = "read", "replaced"
+	case kPRW:
+		fromAct, toAct = "missed", "wrote"
 	}
 	return []Step{c.step(e.from, e.vk, fromAct), c.step(e.to, e.vk, toAct)}
 }
@@ -194,6 +208,12 @@ func (c *Checker) step(ni int32, k vid, action string) Step {
 	n := c.nodeAt(ni)
 	fill := func(t *history.Txn, q int32) {
 		st.Txn, st.Trace, st.Name, st.SQL = t.ID, t.TraceID, t.Name, t.Statement(int(q))
+	}
+	if action == "missed" {
+		if ti, cp, ok := c.predReadOf(ni, k); ok {
+			fill(c.txnAt(ti).t, cp.q)
+			return st
+		}
 	}
 	for _, ti := range n.txns {
 		tr := c.txnAt(ti)
@@ -235,7 +255,7 @@ func staleReads(a Anomaly) []string {
 	var out []string
 	seen := map[string]bool{}
 	for i, e := range a.Edges {
-		if e.Kind != RW || 2*i >= len(a.Steps) {
+		if (e.Kind != RW && e.Kind != PRW) || 2*i >= len(a.Steps) {
 			continue
 		}
 		if sql := a.Steps[2*i].SQL; sql != "" && !seen[sql] {
@@ -256,6 +276,9 @@ func quoteList(xs []string) string {
 
 // fixFor suggests a fix in plain English.
 func fixFor(a Anomaly) string {
+	if a.Phantom {
+		return phantomFix(a)
+	}
 	reads := staleReads(a)
 	lock := "Lock the rows when you read them (SELECT ... FOR UPDATE)"
 	if len(reads) > 0 {
@@ -282,10 +305,64 @@ func forbids(iso string, k Kind) bool {
 		return iso == "read committed" || iso == "repeatable read" || iso == "serializable"
 	case LostUpdate, GSingle:
 		return iso == "repeatable read" || iso == "serializable"
-	case WriteSkew, G2Item:
+	case WriteSkew, G2Item, G2:
 		return iso == "serializable"
 	}
 	return false
+}
+
+// phantomFix suggests a fix for a cycle with a read by condition. Locking
+// the rows read does not help there: the row that was missed did not exist
+// for the reader yet.
+func phantomFix(a Anomaly) string {
+	lock := "Before the read, lock one row that every transaction changing this group of rows also locks or updates (SELECT ... FOR UPDATE on the parent row), so they run one at a time."
+	for _, e := range a.Edges {
+		if e.Kind == WW {
+			lock = fmt.Sprintf("Lock %s(%s) before the read, at the start of the transaction (SELECT ... FROM %s WHERE ... FOR UPDATE), so every transaction that changes it and its rows in %s runs one at a time.",
+				e.Version.Table, e.Version.Key, e.Version.Table, missedTable(a))
+			break
+		}
+	}
+	reads := staleReads(a)
+	what := "A read by condition"
+	if len(reads) > 0 {
+		what = "The read " + quoteList(reads)
+	}
+	return what + " cannot see or lock rows that other transactions are adding at the same time, and FOR UPDATE does not change that. " + lock +
+		" Or keep the stored value with a relative update (for example SET n = n + 1) instead of counting again. Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001."
+}
+
+// missedTable returns the table of the first row a read by condition
+// missed.
+func missedTable(a Anomaly) string {
+	for _, e := range a.Edges {
+		if e.Kind == PRW {
+			return e.Version.Table
+		}
+	}
+	return "the table read"
+}
+
+// phantomSummary describes the first rw-pred edge of a cycle.
+func phantomSummary(a Anomaly) string {
+	for i, e := range a.Edges {
+		if e.Kind != PRW {
+			continue
+		}
+		reader, writer := a.Txns[i], a.Txns[(i+1)%len(a.Txns)]
+		missed := fmt.Sprintf("%s(%s)", e.Version.Table, e.Version.Key)
+		s := fmt.Sprintf("%s read rows of %s chosen by a condition (for example a count) but could not see %s, which %s was writing at the same time", label(reader), e.Version.Table, missed, label(writer))
+		// The usual case: the reader then overwrote a row the writer had
+		// changed, with a value computed from its stale read.
+		for _, o := range a.Edges {
+			if o.Kind == WW && o.From == e.To && o.To == e.From {
+				return fmt.Sprintf("Stale value written to %s(%s): %s, then replaced %s's version of %s(%s), so %s's change to it is lost.",
+					o.Version.Table, o.Version.Key, s, label(writer), o.Version.Table, o.Version.Key, label(writer))
+			}
+		}
+		return s + "."
+	}
+	return ""
 }
 
 // baseRead returns the last read of the replaced row made before write w
@@ -435,10 +512,21 @@ func summarize(a Anomaly) string {
 		s = fmt.Sprintf("Read skew style anomaly (G-single) across %d transactions starting at %s.", len(a.Txns), row)
 	case G2Item:
 		s = fmt.Sprintf("Anti-dependency cycle (G2-item) across %d transactions starting at %s.", len(a.Txns), row)
+	case G2:
+		s = fmt.Sprintf("Anti-dependency cycle with a read by condition (G2) across %d transactions starting at %s.", len(a.Txns), row)
 	case G1c:
 		s = fmt.Sprintf("Circular information flow (G1c) across %d transactions. PostgreSQL should prevent this.", len(a.Txns))
 	case G0:
 		s = fmt.Sprintf("Dirty write cycle (G0) across %d transactions. PostgreSQL should prevent this.", len(a.Txns))
+	}
+	if a.Phantom {
+		if p := phantomSummary(a); p != "" {
+			if strings.HasPrefix(p, "Stale value") {
+				s = p
+			} else {
+				s += " " + p
+			}
+		}
 	}
 	if a.Unexpected {
 		s += " This should be impossible at the isolation level used."

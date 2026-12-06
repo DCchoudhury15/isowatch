@@ -87,6 +87,7 @@ var kindIdent = map[checker.Kind]string{
 	checker.WriteSkew:  "isowatchtest.WriteSkew",
 	checker.GSingle:    "isowatchtest.GSingle",
 	checker.G2Item:     "isowatchtest.G2Item",
+	checker.G2:         "isowatchtest.G2",
 	checker.G1c:        "checker.G1c",
 	checker.G0:         "checker.G0",
 }

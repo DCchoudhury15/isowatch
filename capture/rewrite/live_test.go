@@ -109,9 +109,12 @@ func TestCappedAggregateOnPostgres(t *testing.T) {
 			t.Fatalf("not tracked: %s", p.Reason)
 		}
 		var count, sum int
-		var hidden string
-		if err := conn.QueryRow(ctx, p.SQL, 0).Scan(&count, &sum, &hidden); err != nil {
+		var hidden, snap string
+		if err := conn.QueryRow(ctx, p.SQL, 0).Scan(&count, &sum, &hidden, &snap); err != nil {
 			t.Fatalf("%s: %v", p.SQL, err)
+		}
+		if p.Snap != 2 || !regexp.MustCompile(`^\d+:\d+:[\d,]*$`).MatchString(snap) {
+			t.Fatalf("snapshot column %d: %q", p.Snap, snap)
 		}
 		var rows [][]string
 		if err := json.Unmarshal([]byte(hidden), &rows); err != nil {

@@ -215,6 +215,26 @@ func (c *Checker) newTxn(t *history.Txn, n int32) int32 {
 		}
 		tr.writes[i] = cw
 	}
+	if len(t.Preds) > 0 {
+		preds := make([]cpred, len(t.Preds))
+		for i, p := range t.Preds {
+			preds[i] = cpred{pred: c.predFor(tr.src, p.Pred), stmt: int32(p.Stmt), q: int32(p.Q), snap: parseSnapshot(p.Snap)}
+		}
+		for i, r := range t.Reads {
+			if r.P > 0 && int(r.P) <= len(preds) {
+				cp := &preds[r.P-1]
+				cp.vids = append(cp.vids, mkvid(tr.reads[i].row, r.Xmin))
+			}
+		}
+		for i, p := range t.Preds {
+			cp := &preds[i]
+			cp.nread = len(cp.vids)
+			for _, o := range p.Own {
+				cp.vids = append(cp.vids, mkvid(c.row(tr.src, o.Table, o.Key), o.Xmin))
+			}
+		}
+		c.tpreds[ti] = preds
+	}
 	return ti
 }
 
@@ -235,6 +255,16 @@ func (c *Checker) freeTxn(ti int32) {
 	for _, w := range tr.writes {
 		c.unref(w.oldRow)
 		c.unref(w.newRow)
+	}
+	if len(c.tpreds) == 0 {
+		// nothing to do: the usual case
+	} else if preds, ok := c.tpreds[ti]; ok {
+		for _, cp := range preds {
+			for _, k := range cp.vids[cp.nread:] {
+				c.unref(k.row())
+			}
+		}
+		delete(c.tpreds, ti)
 	}
 	// Keep small heap slices for the next transaction here, but never a
 	// big one, and point back at the arrays otherwise.

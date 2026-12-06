@@ -22,7 +22,8 @@ type SkippedTable struct {
 // temporary tables and tables that belong to an extension.
 const allTablesSQL = `
 SELECT coalesce(json_agg(json_build_array(n.nspname, c.relname, c.relkind::text, k.pk,
-         coalesce(to_regclass(quote_ident(c.relname)) = c.oid, false))
+         coalesce(to_regclass(quote_ident(c.relname)) = c.oid, false), ` + columnsSQL + `,
+         c.relrowsecurity)
        ORDER BY n.nspname, c.relname), '[]')::text
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -55,12 +56,13 @@ func (m *Monitor) loadTables(ctx context.Context, db Querier) error {
 		}
 		for _, row := range list {
 			var schema, name, kind string
-			var pk []string
-			var unqualified bool
-			if len(row) != 5 ||
+			var pk, cols []string
+			var unqualified, rls bool
+			if len(row) != 7 ||
 				json.Unmarshal(row[0], &schema) != nil || json.Unmarshal(row[1], &name) != nil ||
 				json.Unmarshal(row[2], &kind) != nil || json.Unmarshal(row[3], &pk) != nil ||
-				json.Unmarshal(row[4], &unqualified) != nil {
+				json.Unmarshal(row[4], &unqualified) != nil || json.Unmarshal(row[5], &cols) != nil ||
+				json.Unmarshal(row[6], &rls) != nil {
 				return fmt.Errorf("isowatch: listing tables: unexpected row %s", raw)
 			}
 			q := schema + "." + name
@@ -73,7 +75,7 @@ func (m *Monitor) loadTables(ctx context.Context, db Querier) error {
 			case len(pk) == 0:
 				m.skipped = append(m.skipped, SkippedTable{Table: q, Reason: "no primary key"})
 			default:
-				m.tables[q] = &rewrite.Table{Schema: schema, Name: name, PK: pk, Unqualified: unqualified}
+				m.tables[q] = &rewrite.Table{Schema: schema, Name: name, PK: pk, Unqualified: unqualified, Columns: cols, RowSecurity: rls}
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package history
 import (
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 func TestHistoryRoundTrip(t *testing.T) {
@@ -46,5 +47,13 @@ func TestVersionsOfInsertUpdateDelete(t *testing.T) {
 	txn := &Txn{Xids: []uint32{10}}
 	if !txn.Owns(10) || txn.Owns(9) {
 		t.Fatal("Owns is wrong")
+	}
+}
+
+// A collector keeps every read of every transaction in its window, so the
+// size of Read matters. P fills the padding after Xmin.
+func TestReadStaysSmall(t *testing.T) {
+	if n := unsafe.Sizeof(Read{}); n > 56 {
+		t.Fatalf("history.Read is %d bytes, want at most 56", n)
 	}
 }

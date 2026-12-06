@@ -16,6 +16,7 @@ type rows struct {
 	plan  *rewrite.Plan
 	stmt  int
 	q     int
+	pids  []string // names of the statement's conditions, see predIDs
 }
 
 var _ pgx.Rows = (*rows)(nil)
@@ -44,7 +45,7 @@ func (r *rows) Next() bool {
 		raw := r.inner.RawValues()
 		if len(raw) >= r.plan.Hidden {
 			// record copies what it needs; raw is only valid until the next call.
-			r.t.record(r.plan, r.stmt, r.q, raw[len(raw)-r.plan.Hidden:])
+			r.t.record(r.plan, r.stmt, r.q, raw[len(raw)-r.plan.Hidden:], r.pids)
 		}
 		if r.plan.Kind == rewrite.Write && len(raw) == r.plan.Hidden {
 			// A write without its own RETURNING returns no rows. The rows

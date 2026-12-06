@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -38,6 +37,7 @@ type Tx struct {
 	sps      []savepoint
 	done     bool
 	cut      bool // reads past Config.MaxReads were not recorded
+	predStmt int  // 1 + the last statement whose reads by condition were recorded
 }
 
 // Option changes how one transaction is started.
@@ -273,8 +273,23 @@ func (t *Tx) query(ctx context.Context, original, run string, args []any, p *rew
 	}
 	t.m.tracked.Add(1)
 	r := &rows{inner: inner, t: t, plan: p, stmt: t.stmt, q: t.queryIndex(original, p.Normalized)}
+	if p.Snap > 0 {
+		r.pids = predIDs(p, goArgs(params(args)))
+	}
 	t.stmt++
 	return r, nil
+}
+
+// params drops the pgx options that prepare put in front of the
+// arguments, leaving the values of $1, $2...
+func params(args []any) []any {
+	for len(args) > 0 {
+		if _, ok := args[0].(pgx.QueryExecMode); !ok {
+			break
+		}
+		args = args[1:]
+	}
+	return args
 }
 
 // QueryRow runs a statement and returns its first row.
@@ -309,9 +324,13 @@ func (t *Tx) Rollback(ctx context.Context) error {
 }
 
 // record turns the hidden column values of one row into reads or writes.
-func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte) {
+// ids name the statement's conditions (see predIDs).
+func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []string) {
+	if len(p.Preds) > 0 && t.predStmt != stmt+1 {
+		t.predStmt = stmt + 1
+		t.recordPreds(p, stmt, q, hidden, ids)
+	}
 	if p.Kind == rewrite.AggRead {
-		t.recordAggregate(p.Groups[0].Table, stmt, q, hidden[0])
 		return
 	}
 	pos := 0
@@ -351,40 +370,6 @@ func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte) {
 			}
 			t.txn.Writes = append(t.txn.Writes, w)
 		}
-	}
-}
-
-// recordAggregate turns the JSON list of [xmin, pk...] rows an aggregate read
-// into reads. A value we cannot parse is skipped: missing a read can only
-// hide an anomaly, never invent one.
-func (t *Tx) recordAggregate(tbl *rewrite.Table, stmt, q int, raw []byte) {
-	if raw == nil {
-		return
-	}
-	var rowsRead [][]*string
-	if err := json.Unmarshal(raw, &rowsRead); err != nil {
-		return
-	}
-	for _, r := range rowsRead {
-		if len(r) != 1+len(tbl.PK) {
-			continue
-		}
-		vals := make([][]byte, len(r))
-		for i, v := range r {
-			if v != nil {
-				vals[i] = []byte(*v)
-			}
-		}
-		x, key, ok := t.decode(vals)
-		if !ok || t.txn.Owns(x) {
-			continue
-		}
-		if t.full() {
-			return
-		}
-		t.txn.Reads = append(t.txn.Reads, history.Read{
-			Table: tbl.QualifiedName(), Key: key, Xmin: x, Stmt: stmt, Q: q,
-		})
 	}
 }
 

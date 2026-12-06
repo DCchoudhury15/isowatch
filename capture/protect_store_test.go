@@ -43,7 +43,7 @@ func (fakeServer) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, "pg_control_system") {
 		return fakeRow{"7712774237395902507"}
 	}
-	return fakeRow{"public", args[0].(string), "r", []string{"id"}, true}
+	return fakeRow{"public", args[0].(string), "r", []string{"id"}, true, []string{"id", "owner", "balance"}, false}
 }
 
 // fakeStore is a Store in memory that can be made to fail or to block.

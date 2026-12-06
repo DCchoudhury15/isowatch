@@ -19,6 +19,10 @@
 //
 //	old.xmin::text, old.pk1::text, ..., new.xmin::text, new.pk1::text, ...
 //
+// When an aggregate reads rows by a condition, as count(*) does, the
+// statement also returns its snapshot, and an UPDATE or DELETE also returns
+// the rows its aggregate subqueries read. See pred.go.
+//
 // The rule is: when in doubt, do not rewrite. A statement that is not
 // rewritten still runs exactly as written, it is just not tracked. A wrong
 // rewrite could make a query fail, which would abort the user's transaction.
@@ -41,6 +45,15 @@ type Table struct {
 	// Unqualified is true when the bare table name resolves to this table
 	// with the default search_path, so queries may omit the schema.
 	Unqualified bool
+	// Columns lists the table's columns. It tells whether a bare column
+	// name in a subquery belongs to this table or to the outer query.
+	// Without it, a subquery with bare column names is not used as a
+	// condition (see pred.go).
+	Columns []string
+	// RowSecurity is true when row level security is on for the table.
+	// The same condition may then choose different rows for different
+	// users, so it is not used as a condition.
+	RowSecurity bool
 }
 
 // QualifiedName returns schema.name.
@@ -101,6 +114,12 @@ type Plan struct {
 	// Normalized is the original SQL with literal values replaced by $1,
 	// $2, ... It is set when Watched is true and the SQL can be normalized.
 	Normalized string
+	// Preds are the reads by condition (see pred.go). An AggRead has one;
+	// a Write has one per aggregate subquery IsoWatch can follow.
+	Preds []Pred
+	// Snap is 1 + the index of the hidden column that holds the
+	// statement's snapshot, or 0 when there is none.
+	Snap int
 }
 
 // Generic reasons that Make replaces with a more precise one when the
@@ -178,9 +197,21 @@ func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog, o Options
 	case stmt.GetUpdateStmt() != nil:
 		u := stmt.GetUpdateStmt()
 		p = planWrite(u.Relation, &u.ReturningList, u.FromClause, cat)
+		if p.Kind == Write {
+			exprs := []*pg_query.Node{u.WhereClause}
+			for _, t := range u.TargetList {
+				if rt := t.GetResTarget(); rt != nil {
+					exprs = append(exprs, rt.Val)
+				}
+			}
+			addConditions(p, &u.ReturningList, exprs, cat, o)
+		}
 	case stmt.GetDeleteStmt() != nil:
 		d := stmt.GetDeleteStmt()
 		p = planWrite(d.Relation, &d.ReturningList, d.UsingClause, cat)
+		if p.Kind == Write {
+			addConditions(p, &d.ReturningList, []*pg_query.Node{d.WhereClause}, cat, o)
+		}
 	case stmt.GetInsertStmt() != nil:
 		i := stmt.GetInsertStmt()
 		p = planWrite(i.Relation, &i.ReturningList, nil, cat)
@@ -498,34 +529,26 @@ func planAggregate(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 		return &Plan{Kind: Untracked, Reason: "volatile function in an aggregate query"}
 	}
 
-	// Build the subquery from a template, then put copies of the real FROM
-	// and WHERE into it. With a cap, the rows are picked in an inner query
-	// with LIMIT, and only those are put in the list.
-	ref := quoteIdent(refName(rv))
-	cols := []string{ref + `."xmin"::text`}
-	for _, pk := range tbl.PK {
-		cols = append(cols, ref+"."+quoteIdent(pk)+"::text")
-	}
-	row := "json_build_array(" + strings.Join(cols, ", ") + ")"
-	tmpl := "SELECT (SELECT coalesce(json_agg(" + row + "), '[]'::json) FROM placeholder)::text AS " + hiddenName(0)
-	if o.MaxAggRows > 0 {
-		tmpl = "SELECT (SELECT coalesce(json_agg(_isowatch_rows.r), '[]'::json) FROM (SELECT " + row +
-			" AS r FROM placeholder LIMIT " + strconv.Itoa(o.MaxAggRows) + ") _isowatch_rows)::text AS " + hiddenName(0)
-	}
-	tt, err := pg_query.Parse(tmpl)
-	if err != nil {
+	// The hidden column is a subquery with copies of the real FROM and
+	// WHERE. With a cap, the rows are picked in an inner query with LIMIT,
+	// and only those are put in the list.
+	target, ok := rowsColumn(s.FromClause[0], s.WhereClause, rv, tbl, o, 0)
+	if !ok {
 		return &Plan{Kind: Untracked, Reason: "aggregate template error"}
 	}
-	target := tt.Stmts[0].Stmt.GetSelectStmt().TargetList[0]
-	cast := target.GetResTarget().Val.GetTypeCast()
-	sub := cast.Arg.GetSubLink().Subselect.GetSelectStmt()
-	if o.MaxAggRows > 0 {
-		sub = sub.FromClause[0].GetRangeSubselect().Subquery.GetSelectStmt()
-	}
-	sub.FromClause = []*pg_query.Node{proto.Clone(s.FromClause[0]).(*pg_query.Node)}
-	if s.WhereClause != nil {
-		sub.WhereClause = proto.Clone(s.WhereClause).(*pg_query.Node)
-	}
+	p := &Plan{Kind: AggRead, Groups: []Group{{Table: tbl}}, Hidden: 1, Preds: []Pred{{Table: tbl, Col: 0}}}
 	s.TargetList = append(s.TargetList, target)
-	return &Plan{Kind: AggRead, Groups: []Group{{Table: tbl}}, Hidden: 1}
+
+	// When the condition means the same rows in every session, also return
+	// the snapshot, so the checker can tell which rows it could not see.
+	if !tbl.RowSecurity && deterministic(s.WhereClause, rv, tbl, false) {
+		if text, params, ok := condition(s.FromClause[0], s.WhereClause); ok {
+			if snap, ok := snapColumn(1); ok {
+				s.TargetList = append(s.TargetList, snap)
+				p.Preds[0].Text, p.Preds[0].Params = text, params
+				p.Snap, p.Hidden = 2, 2
+			}
+		}
+	}
+	return p
 }

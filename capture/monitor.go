@@ -166,10 +166,18 @@ SELECT n.nspname, c.relname, c.relkind::text,
                  CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
                  WHERE i.indrelid = c.oid AND i.indisprimary), '{}'::text[]),
-       coalesce(to_regclass(quote_ident(c.relname)) = c.oid, false)
+       coalesce(to_regclass(quote_ident(c.relname)) = c.oid, false),
+       ` + columnsSQL + `,
+       c.relrowsecurity
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.oid = to_regclass($1)`
+
+// columnsSQL lists the columns of table c, for telling which table a bare
+// column name in a subquery belongs to.
+const columnsSQL = `coalesce((SELECT array_agg(a.attname::text ORDER BY a.attnum)
+                 FROM pg_attribute a
+                 WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '{}'::text[])`
 
 // serverInfoSQL reads the version, the default isolation level and whether
 // the role may call pg_control_system(). systemIDSQL is only run when it
@@ -227,9 +235,9 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 	}
 	for _, name := range cfg.Tables {
 		var schema, rel, kind string
-		var pk []string
-		var unqualified bool
-		err := db.QueryRow(ctx, tableInfoSQL, name).Scan(&schema, &rel, &kind, &pk, &unqualified)
+		var pk, cols []string
+		var unqualified, rls bool
+		err := db.QueryRow(ctx, tableInfoSQL, name).Scan(&schema, &rel, &kind, &pk, &unqualified, &cols, &rls)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("isowatch: table %q not found", name)
 		}
@@ -242,7 +250,7 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 		if len(pk) == 0 {
 			return nil, fmt.Errorf("isowatch: table %q has no primary key", name)
 		}
-		t := &rewrite.Table{Schema: schema, Name: rel, PK: pk, Unqualified: unqualified}
+		t := &rewrite.Table{Schema: schema, Name: rel, PK: pk, Unqualified: unqualified, Columns: cols, RowSecurity: rls}
 		m.tables[t.QualifiedName()] = t
 	}
 	// Tables first: startProtection checks that the protection table is

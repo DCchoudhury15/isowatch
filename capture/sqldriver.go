@@ -347,7 +347,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 		}
 		return res, err
 	}
-	rows, err := c.track(ctx, query, p, func() (driver.Rows, error) {
+	rows, err := c.track(ctx, query, p, args, func() (driver.Rows, error) {
 		return q.QueryContext(ctx, p.SQL, args)
 	})
 	if err != nil {
@@ -372,20 +372,42 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 		}
 		return &afterRows{Rows: rows, done: func() { c.after(p) }}, nil
 	}
-	return c.track(ctx, query, p, func() (driver.Rows, error) {
+	return c.track(ctx, query, p, args, func() (driver.Rows, error) {
 		return q.QueryContext(ctx, p.SQL, args)
 	})
 }
 
 // track runs a rewritten statement and returns rows that record it.
-func (c *sqlConn) track(ctx context.Context, original string, p *rewrite.Plan, run func() (driver.Rows, error)) (*sqlRows, error) {
+func (c *sqlConn) track(ctx context.Context, original string, p *rewrite.Plan, args []driver.NamedValue, run func() (driver.Rows, error)) (*sqlRows, error) {
 	rec, auto := c.recorder(ctx)
 	inner, err := run()
 	if err != nil {
 		return nil, err
 	}
-	s := rec.Statement(original, p)
+	var s Stmt
+	if NeedsArgs(p) {
+		s = rec.statement(original, p, namedArgs(args))
+	} else {
+		s = rec.Statement(original, p)
+	}
 	return &sqlRows{inner: inner, rec: rec, plan: p, s: s, auto: auto, ctx: ctx}, nil
+}
+
+// namedArgs returns the arg function for database/sql parameters. Named
+// parameters are not used by PostgreSQL drivers; one makes the values
+// unknown.
+func namedArgs(args []driver.NamedValue) func(int) ([]byte, bool) {
+	return func(n int) ([]byte, bool) {
+		for _, a := range args {
+			if a.Ordinal == n {
+				if a.Name != "" {
+					return nil, false
+				}
+				return argBytes(a.Value, 0)
+			}
+		}
+		return nil, false
+	}
 }
 
 func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
@@ -482,7 +504,7 @@ func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		}
 		return res, err
 	}
-	rows, err := s.c.track(ctx, s.query, s.plan, func() (driver.Rows, error) {
+	rows, err := s.c.track(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
 		return stmtQuery(ctx, s.inner, args)
 	})
 	if err != nil {
@@ -510,7 +532,7 @@ func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 		}
 		return &sqlRows{inner: rows, plan: s.plan}, nil
 	}
-	return s.c.track(ctx, s.query, s.plan, func() (driver.Rows, error) {
+	return s.c.track(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
 		return stmtQuery(ctx, s.inner, args)
 	})
 }

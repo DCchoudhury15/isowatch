@@ -587,3 +587,88 @@ func TestBatchWithAnErrorInTheMiddle(t *testing.T) {
 		})
 	}
 }
+
+// TestStaleCountThroughProxy runs Gitea's comment path through the proxy
+// in every query exec mode: two transactions add a comment and count the
+// comments again; the second count waits for the first one's row lock and
+// then stores a count that misses the first comment. The proxy takes the
+// count's parameters from Bind (or the literals from the SQL in the simple
+// protocol), so both counts name the same condition.
+func TestStaleCountThroughProxy(t *testing.T) {
+	issue, comment := tableName("px_issue"), tableName("px_comment")
+	h := newHarness(t, map[string]string{
+		issue:   "id int PRIMARY KEY, num_comments int NOT NULL DEFAULT 0",
+		comment: "id serial PRIMARY KEY, issue_id int NOT NULL, body text",
+	})
+	add := fmt.Sprintf("INSERT INTO %s (issue_id, body) VALUES ($1, 'hi')", comment)
+	recount := fmt.Sprintf("UPDATE %s SET num_comments = (SELECT count(*) FROM %s WHERE issue_id = $1) WHERE id = $1", issue, comment)
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			h.reset()
+			h.exec(fmt.Sprintf("DELETE FROM %s; DELETE FROM %s; INSERT INTO %s VALUES (1, 0)", comment, issue, issue))
+			pool := h.pool(mode)
+			ctx := context.Background()
+			c1, _ := pool.Acquire(ctx)
+			defer c1.Release()
+			c2, _ := pool.Acquire(ctx)
+			defer c2.Release()
+			t1, err := c1.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t2, err := c2.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tx := range []pgx.Tx{t1, t2} {
+				if _, err := tx.Exec(ctx, add, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := t1.Exec(ctx, recount, 1); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := t2.Exec(ctx, recount, 1)
+				done <- err
+			}()
+			for i := 0; ; i++ {
+				var n int
+				if err := h.direct.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0", issue).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n > 0 {
+					break
+				}
+				if i > 200 {
+					t.Fatal("the second count never waited")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := t1.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if err := t2.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var stored int
+			if err := h.direct.QueryRow(ctx, fmt.Sprintf("SELECT num_comments FROM %s WHERE id = 1", issue)).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored != 1 {
+				t.Fatalf("the race did not happen: stored %d", stored)
+			}
+			txns, anomalies := h.reported()
+			if len(txns) != 2 || len(txns[0].Preds) != 1 || len(txns[1].Preds) != 1 || txns[0].Preds[0].Pred != txns[1].Preds[0].Pred {
+				t.Fatalf("both counts should name one condition: %+v", txns)
+			}
+			if len(anomalies) != 1 || anomalies[0].Kind != checker.GSingle || !anomalies[0].Phantom {
+				t.Fatalf("want one stale count, got %+v", anomalies)
+			}
+		})
+	}
+}
