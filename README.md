@@ -256,17 +256,19 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 | The same through `database/sql` (5 runs) | **Exact match every run** (600, 600, 602, 589, 588) |
 | False alarms with `SELECT ... FOR UPDATE` | **0** |
 | False alarms at SERIALIZABLE (random transfers, every run) | **0** |
+| Real race in Gitea, run unchanged through the proxy: 30 comments at once, stored count 4 | **Found** (a count that missed comments being added); no alerts on other paths |
 | Write skew caught at READ COMMITTED and REPEATABLE READ | **Yes** |
 | Protection: increments lost after IsoWatch protected the transaction | **0 of 640** |
 | Extra latency per transaction (read + update, local Docker) | **About 20 to 55 microseconds** |
 | Checker speed (one CPU core) | **About 500,000 to 600,000 transactions per second** |
 | Collector speed, decoding and checking (one CPU core) | **About 330,000 transactions per second** |
+| Collector speed, decoding on the other cores (12 cores) | **About 640,000 transactions per second** |
 
 ## What it can and cannot see
 
 IsoWatch is careful: when it is not sure it can rewrite a query safely, it runs the query unchanged and simply does not track it. That can cause a missed anomaly, but never a false alarm and never a broken query.
 
-Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked. It does not yet track aggregates over joins, `GROUP BY`, `DISTINCT`, `UNION`, `WITH` queries, subqueries, `MERGE`, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
+Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](docs/results.md#8-real-apps-unchanged-through-the-proxy)). It does not yet track aggregates over joins, `GROUP BY`, `DISTINCT`, `UNION`, `WITH` queries, subqueries, `MERGE`, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
 
 ## Is this new?
 

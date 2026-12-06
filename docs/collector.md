@@ -119,6 +119,7 @@ The anomaly span carries these attributes:
 | `isowatch.issue.first_seen` | When the issue was first seen |
 | `isowatch.issue.lost_writes` | Lost writes counted for this issue so far (only when above 0) |
 | `isowatch.anomaly.kind`, `.summary`, `.fix`, `.names`, `.steps`, `.traces`, ... | This occurrence: what happened, which SQL, how to fix it, and the traces of the requests involved |
+| `isowatch.anomaly.phantom` | `true` when a read by condition (a count) in the cycle missed a row another transaction was writing; left out otherwise |
 
 The processor reads the `isowatch.txn` spans of each batch, so a batch that held only those spans sends nothing on.
 
@@ -143,7 +144,7 @@ The processor posts one JSON message per new issue. It has a `text` field, so a 
 }
 ```
 
-`event` is `new_issue`, or `repeat` for the counts sent with `repeat: true`.
+`event` is `new_issue`, or `repeat` for the counts sent with `repeat: true`. `anomaly.phantom` is added, set to `true`, when a read by condition missed a row (see [How it works](how-it-works.md#5b-a-count-that-missed-a-row-phantoms)).
 
 Posting never slows the pipeline. Messages wait in a queue of 100. If the webhook is down long enough to fill it, new messages are dropped and counted in `isowatch_notifications_dropped{target="webhook"}`. Slack webhook URLs contain a secret, so the URL is never written to the logs.
 

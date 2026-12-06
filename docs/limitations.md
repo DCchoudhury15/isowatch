@@ -21,7 +21,7 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 | `SELECT` with `GROUP BY`, `HAVING`, `DISTINCT` or window functions | Adding a plain column would break the query |
 | Aggregates (`count`, `sum`, ...) over a join or subquery, with `FILTER`, or with a volatile function such as `random()` in `WHERE` | See "Aggregates" below |
 | `SELECT` with `WITH`, `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `SELECT INTO` | Table names may refer to something else; kept simple on purpose |
-| Watched tables inside subqueries, or behind a join that has its own alias | Only tables directly in `FROM` (including plain joins) are tracked |
+| Watched tables inside subqueries, or behind a join that has its own alias | Only tables directly in `FROM` (including plain joins) are tracked. One exception: an aggregate subquery in an `UPDATE`'s `SET` or `WHERE`, or a `DELETE`'s `WHERE`, is tracked as a read by condition when it meets the rules below |
 | `MERGE` | Not supported yet |
 | Rows read by `INSERT ... SELECT` or by `UPDATE ... FROM` | The write is tracked, the extra read is not |
 | Several statements in one string, `SendBatch`, `CopyFrom` | Not supported yet. Through `mon.Wrap`, batches and `CopyFrom` are counted as untracked, so the coverage report shows them. The proxy does track pipelined statements sent one by one (the extended protocol), but not several statements in one string |
@@ -32,7 +32,10 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 ## Anomalies it cannot see yet
 
-* **Phantoms.** "Count the doctors on call" is tracked (see "Aggregates" below), and so is selecting the rows themselves. Both record the rows that matched your `WHERE` at that moment. A row **inserted** by someone else that would have matched (a phantom) is not seen.
+* **Most phantoms.** A row that another transaction was inserting (or changing so that it matches) is invisible to a read by condition. IsoWatch sees this only for **aggregates** (see "Reads by condition" below), and only once some read of the same condition lists that row while its writer is still in the window. A count that includes its own new row, as Gitea's comment count does, is enough. Not seen yet:
+  * plain `SELECT ... WHERE` without an aggregate: when it returns no rows, there is no row to carry the snapshot, which is exactly the "check nothing exists, then insert" pattern;
+  * `EXISTS (...)`, `INSERT ... SELECT ... WHERE NOT EXISTS`, and aggregates over a join (Gitea's closed-issue count per label joins two tables);
+  * a missed row that no read of the same condition ever lists, for example when nobody counts again after the insert.
 * **Anomalies across separate transactions** of one request are only found with `group_by: trace` in the collector, or `checker.ByTrace` in your app. By default each database transaction is checked on its own.
 * **Very long transactions.** Transactions are forgotten after the window (2 minutes by default). A cycle with a transaction older than that is missed. Set the window longer than your longest transaction. With `group_by: trace`, a request that runs longer than the window (a worker that keeps one trace open) keeps only its transactions from the last window.
 * **Transactions that read very many rows.** A transaction records at most `Config.MaxReads` rows as read (10,000 by default). A race on a row past that limit is missed. `mon.Stats().ReadsCut` counts these transactions; set `MaxReads: -1` for no limit.
@@ -52,6 +55,22 @@ That is only safe when running the `WHERE` clause twice gives the same rows, so 
 
 The hidden column lists the matching rows, but at most one more than `Config.MaxReads` (10,001 by default): the list is picked with `LIMIT`, so PostgreSQL stops early. A `count(*)` over a big table then costs about the same as without IsoWatch, plus up to about 350 KB of hidden column. Rows past the limit are not tracked, and the transaction is counted in `mon.Stats().ReadsCut`.
 
+## Reads by condition
+
+When an aggregate's `WHERE` clause chooses the same rows in every session, IsoWatch also records the statement's snapshot (`pg_current_snapshot()`, one more hidden column) and names the condition by a hash of its SQL and parameter values. The checker then finds rows the read could not see (see [How it works](how-it-works.md#5b-a-count-that-missed-a-row-phantoms)).
+
+A condition is used only when it has one watched table in `FROM` and a `WHERE` clause made of:
+
+* columns of that table: a bare column name must be one of the table's columns, since otherwise it may come from an outer query; a qualified one must use the table's own name or alias,
+* parameters and constants, comparisons, `AND`, `OR`, `NOT`, `IN`, `LIKE`, `BETWEEN`, `IS NULL`, `CASE` and `COALESCE`,
+* casts to simple types (numbers, text, `bool`, `uuid`, `bytea`), and a short list of functions that always give the same result (`lower`, `upper`, `length`, `abs`, `substr` and similar).
+
+Anything else keeps the old tracking (the rows are still recorded as reads, without the condition): `now()`, `CURRENT_DATE` and other time functions, casts to dates or times (`'today'::date`), other functions, subqueries, and tables with row level security on (the same condition can mean different rows for different users). Inside an `UPDATE` or `DELETE`, an aggregate subquery that breaks these rules is not tracked at all, because it may depend on the row being updated. Neither is one with `LIMIT`, `GROUP BY` or `DISTINCT`.
+
+Two reads only count as the same condition when the SQL and the values match exactly. `issue_id = 5` and `issue_id = $1` with 5, or the same value sent as text by one client and as binary by another, are two conditions. That can only hide a phantom, never invent one.
+
+**Cost.** For an aggregate subquery inside an `UPDATE` or `DELETE`, a copy of it runs once more in `RETURNING` to list the rows it read, so the count is computed twice. On an indexed condition (like `issue_id = $1`) that is cheap; on a count over many rows it doubles that work.
+
 ## Protection
 
 * It only protects **named** transactions (`capture.WithName`), and only the names that took part in an anomaly IsoWatch saw. Other code that could race is not protected.
@@ -67,4 +86,4 @@ The hidden column lists the matching rows, but at most one more than `Config.Max
 * **Apps that lock with their own mechanism** (Redis locks, advisory locks, version checks in code) may look anomalous at the SQL level even when the app is safe. Research shows this is common. Use `IgnoreNames` or `IgnoreTables` for those.
 * **Read-only checks of your own writes** are ignored, which is correct: reading your own write is not a dependency.
 * **The collector logs** only the first few identical messages per second by default. The example config turns that off. The `isowatch.anomaly` spans are never sampled.
-* **Overhead.** Each tracked statement returns a few extra small text columns. In local tests this added about 20 to 55 microseconds per transaction. Measure it in your own setup.
+* **Overhead.** Each tracked statement returns a few extra small text columns (aggregates also run their condition a second time, see "Reads by condition"). In local tests this added about 20 to 55 microseconds per transaction. Measure it in your own setup.

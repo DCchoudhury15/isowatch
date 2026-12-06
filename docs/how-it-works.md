@@ -24,6 +24,8 @@ IsoWatch wraps your pgx transaction. For each statement on a watched table it ad
 |---|---|
 | `SELECT balance FROM accounts WHERE id = $1` | `SELECT balance, accounts.xmin::text AS __isowatch_0, accounts.id::text AS __isowatch_1 FROM accounts WHERE id = $1` |
 | `UPDATE accounts SET balance = $1 WHERE id = $2` | `UPDATE ... RETURNING old.xmin::text, old.id::text, new.xmin::text, new.id::text` |
+| `SELECT count(*) FROM doctors WHERE on_call` | `SELECT count(*), (SELECT json_agg(...) FROM doctors WHERE on_call)::text, pg_current_snapshot()::text FROM doctors WHERE on_call`: every row the count read, and the snapshot (see 5b) |
+| `UPDATE issue SET n = (SELECT count(*) FROM comment WHERE issue_id = $1) WHERE id = $1` | the `RETURNING` above, plus the rows of a copy of the count and the snapshot |
 
 `RETURNING old.xmin` is new in PostgreSQL 18. It tells us exactly which version an update or delete replaced.
 
@@ -86,6 +88,30 @@ B: read alice at 100, read bob at 100, write bob
 
 Cycle again, this time across two different rows. That is **write skew**.
 
+## 5b. A count that missed a row (phantoms)
+
+Gitea keeps the number of comments on an issue in the issue row. After each new comment it runs:
+
+```sql
+UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1) WHERE id = $1
+```
+
+Two people comment at the same time. At READ COMMITTED each count runs on its own snapshot, taken when the statement starts, so each one misses the other's new comment. B's UPDATE then waits for A's lock on the issue row, and when A commits, B writes its count over A's. The issue says 1 comment, but there are 2. We measured this on a real Gitea: 30 comments posted at once left counts of 5 to 13.
+
+No row version shows this. B never read A's comment: it did not exist for B yet. That is a **phantom**. So for a read by condition (an aggregate like this count, in a `SELECT` or inside an `UPDATE` or `DELETE`) IsoWatch records two more things:
+
+* **which condition it was**: a hash of the condition's SQL with its parameter values. The same SQL with the same values chooses the same rows in every session.
+* **the snapshot it ran on**: `pg_current_snapshot()`, from the same statement. It says which transactions were still running, and the first transaction id that had not started yet.
+
+A count that lists its own new comment (A's count lists A's comment) shows that this comment matches the condition. B's snapshot shows that A was still running when B counted. So B could not see A's comment:
+
+* B's count missed A's comment, which matches it: `B -rw-> A` (shown as `rw-pred`)
+* B replaced the issue version A wrote: `A -ww-> B`
+
+A cycle, and the alert says: *Stale value written to issue(1): txn B read rows of comment chosen by a condition (for example a count) but could not see comment(9), which txn A was writing at the same time, then replaced txn A's version of issue(1), so txn A's change to it is lost.*
+
+Again nothing is guessed. The comment's version is in a count's own result, and the snapshot comes from PostgreSQL. A link is only added when the snapshot proves the writer was still running (or had not started), and only between transactions that overlapped in time.
+
 ## 6. Kinds of anomalies
 
 | Kind | What it means | Can PostgreSQL allow it? |
@@ -94,7 +120,10 @@ Cycle again, this time across two different rows. That is **write skew**.
 | `write-skew` | Two transactions each acted on data the other was changing | At READ COMMITTED and REPEATABLE READ, yes |
 | `G-single` | Other cycles with one `rw` link (for example read skew) | At READ COMMITTED, yes |
 | `G2-item` | Other cycles with two or more `rw` links | Below SERIALIZABLE, yes |
+| `G2` | Like `G2-item`, longer than two transactions, with a read by condition that missed a row | Below SERIALIZABLE, yes |
 | `G1c`, `G0` | Cycles with no `rw` link at all | No, never |
+
+An alert whose cycle has an `rw-pred` link (a read by condition that missed a row) also has `"phantom": true`.
 
 If every transaction in a cycle ran at a level that should have prevented it, IsoWatch marks the alert **unexpected**. That would point to a database bug or to something IsoWatch could not see.
 

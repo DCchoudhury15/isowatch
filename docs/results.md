@@ -104,6 +104,10 @@ There are more alerts than lost writes because each alert is one cycle, and one 
 | A report that read 5,000 rows and commits after all of them changed | 80 ms | 1.2 ms |
 | `SELECT count(*)` over 200,000 rows, tracked (plain: 14 ms) | 118 ms | 15 ms |
 
+**Decoding on other cores.** Only the checker has to take transactions one at a time. So for a big batch the collector now decodes spans on other cores, in chunks of 64, while it checks the chunks already decoded, in their original order. The checker sees exactly what it saw before (`TestDecodeAheadKeepsOrder`). On the same batches, all 12 cores, 5 runs each, alternating old and new: **1.81 to 1.56 microseconds per transaction** (median), about 640,000 per second. On one core nothing changes.
+
+Reads by condition cost the checker nothing when no transaction has them: their indexes live beside the main tables and stay empty, and the records of the main tables kept their size. Measured on one core over 12 alternating runs: transactions spread over 10,000 rows 1.39 microseconds before and after; one hot row 1.27 before, 1.30 after (the summary of each anomaly checks for the new case).
+
 The checker holds one lock while it works, so the timer work is time when no new transaction can be added. The history is still the same JSON: the new encoder writes the same bytes as before, and the decoder falls back to Go's `encoding/json` for anything it does not expect, so old and new apps and collectors work together.
 
 How the checker got faster:
@@ -127,3 +131,33 @@ So about 20 to 55 microseconds per transaction here. Most of that is the extra c
 ## 7. SQL rewriting is checked on a real server
 
 `TestRewrittenSQLRunsOnPostgres` sends every rewritten statement (selects with aliases, joins, `USING`, `FOR UPDATE`, `ORDER BY`, composite keys, updates with `FROM`, deletes, inserts, upserts, `ON CONFLICT DO NOTHING`) to PostgreSQL 18 and checks that it runs.
+
+## 8. Real apps, unchanged, through the proxy
+
+We ran two open source Go apps on PostgreSQL 18.6 through `isowatch-proxy` with `-watch-all`, without changing a line of them, and sent them concurrent requests (`curl` with `xargs -P`).
+
+| App | Driver | Transactions | Statements tracked | Desyncs | Proxy errors |
+|---|---|---|---|---|---|
+| Gitea 28.4 | xorm + lib/pq | 7,875 | 98% of 9,446 on watched tables (the rest: `DISTINCT`) | 0 | 0 |
+| Listmonk 6.2 | sqlx + lib/pq | 341 | 42% of 816 (the rest: `WITH` queries) | 0 | 0 |
+
+Every request behaved the same as without the proxy.
+
+**A real race in Gitea.** Gitea stores counters in parent rows and recomputes them with a count inside an `UPDATE`:
+
+```sql
+UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1 AND type IN (...)) WHERE id = $2
+```
+
+30 comments posted at once to one issue left `num_comments` at 7, 5, 13 and 6 in four runs, instead of 30. 30 issues closed at once left a label's `num_closed_issues` at 3, 6 and 4. It happens with Gitea connected straight to PostgreSQL too, so the proxy is not the cause. The milestone counters, built the same way, were right every time. How it happens is in [How it works](how-it-works.md#5b-a-count-that-missed-a-row-phantoms).
+
+In that first run IsoWatch saw nothing: the missed comment is a phantom, and IsoWatch only followed row versions. That is why it now records reads by condition (see [How it works](how-it-works.md#5b-a-count-that-missed-a-row-phantoms)). We ran the same Gitea again through the new proxy:
+
+| Load | Stored count | Real count | IsoWatch |
+|---|---|---|---|
+| 30 comments on a new issue at once | 4 | 30 | 348 alerts, all on `comment` and `issue`, every one a missed comment: 28 `G-single` ("Stale value written to public.issue(...)"), 319 `write-skew` (two counts that each missed the other's comment) and 1 `G2` |
+| 30 issues created, then closed, at once | 125 and 120 (right) | 125 and 120 | none |
+
+The proxy reports every cycle it finds; the collector groups them into issues (one per kind of bug). The same statement shape is also found from the pgx library, from `database/sql` (plain and prepared statements) and through the proxy in every pgx query mode (`TestDetectsStaleCount`, `TestSQLStaleCount`, `TestStaleCountThroughProxy`, on a real server).
+
+**What the trial showed is missing.** Listmonk writes most of its SQL as `WITH` queries, which are not tracked, so IsoWatch saw only 42% of its statements. Gitea's closed-issue count per label is an aggregate over a join, which is not tracked as a read by condition. Both are listed in [Limitations](limitations.md).

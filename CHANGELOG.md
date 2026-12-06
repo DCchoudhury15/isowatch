@@ -69,6 +69,20 @@ collector image are released together with the same version. See
 - `capture/rewrite.MakeWith` with `Options.MaxAggRows`: the hidden list of an
   aggregate is picked with `LIMIT`, one more than `MaxReads`, so a tracked
   `count(*)` over a big table costs about the same as an untracked one.
+- Reads by condition (phantoms). For an aggregate over one table, in a
+  `SELECT` or as a subquery in an `UPDATE` or `DELETE` (like Gitea's
+  `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE
+  issue_id = $1)`), IsoWatch also records the statement's snapshot
+  (`pg_current_snapshot()`) and names the condition by a hash of its SQL and
+  parameter values (`history.PredRead`, `history.Read.P`). The checker adds an
+  `rw-pred` edge when a read could not see a row that matches its condition
+  and that a transaction running at the same time wrote, so a count that
+  missed a concurrent insert and was then written over another's count is
+  reported (`G-single` with `Anomaly.Phantom`). New kind `G2` for longer
+  cycles with such an edge. Only conditions that mean the same rows in every
+  session are used (no `now()`, no outer columns, no row level security).
+  Works in the pgx wrapper, in `database/sql` (`Recorder.StatementArgs`) and
+  in the proxy. `rewrite.Table` has `Columns` and `RowSecurity`.
 - `history`: a faster encoder and decoder for the history attribute. The
   JSON is the same bytes as before; anything unusual falls back to
   `encoding/json`.
@@ -99,6 +113,11 @@ collector image are released together with the same version. See
 
 #### Collector processor (`processor/isowatchprocessor`)
 
+- Big batches are decoded on other cores in chunks of 64 spans while the
+  checker takes the chunks already decoded, in order, so results are the
+  same. About 14% faster per transaction on 12 cores. Anomaly spans carry
+  `isowatch.anomaly.phantom` and webhook messages `anomaly.phantom` when a
+  read by condition missed a row.
 - An OpenTelemetry Collector processor that checks `isowatch.txn` spans and
   adds an `isowatch.anomaly` span, linked to the other requests, to the trace
   of the request that completed each anomaly. Settings: `window`, `group_by`,
