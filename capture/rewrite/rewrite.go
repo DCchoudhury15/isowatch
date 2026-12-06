@@ -504,20 +504,20 @@ func quoteIdent(s string) string {
 }
 
 // planAggregate handles a SELECT whose result is computed from aggregates.
-// Only the simplest shape is tracked: one watched table directly in FROM, no
-// window functions, no FILTER, nothing volatile. Everything else stays
-// untracked, as the package rule says.
+// Only simple shapes are tracked: one watched table directly in FROM, or
+// two joined by an inner join (see pred.go); no window functions, no
+// FILTER, nothing volatile. Everything else stays untracked, as the
+// package rule says.
 func planAggregate(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
-	if len(s.FromClause) != 1 || s.FromClause[0].GetRangeVar() == nil {
-		return &Plan{Kind: Untracked, Reason: "aggregate over a join or subquery"}
-	}
-	rv := s.FromClause[0].GetRangeVar()
-	tbl, ok := lookup(rv, cat)
-	if !ok {
-		return &Plan{Kind: Untracked, Reason: "no watched table"}
-	}
-	if aliasIsOldOrNew(rv) {
-		return &Plan{Kind: Untracked, Reason: "table alias named old or new"}
+	single := len(s.FromClause) == 1 && s.FromClause[0].GetRangeVar() != nil
+	if single {
+		rv := s.FromClause[0].GetRangeVar()
+		if _, ok := lookup(rv, cat); !ok {
+			return &Plan{Kind: Untracked, Reason: "no watched table"}
+		}
+		if aliasIsOldOrNew(rv) {
+			return &Plan{Kind: Untracked, Reason: "table alias named old or new"}
+		}
 	}
 	window, filter, vol := funcCalls(s)
 	switch {
@@ -529,26 +529,35 @@ func planAggregate(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 		return &Plan{Kind: Untracked, Reason: "volatile function in an aggregate query"}
 	}
 
-	// The hidden column is a subquery with copies of the real FROM and
-	// WHERE. With a cap, the rows are picked in an inner query with LIMIT,
-	// and only those are put in the list.
-	target, ok := rowsColumn(s.FromClause[0], s.WhereClause, rv, tbl, o, 0)
+	// The hidden columns are subqueries with copies of the real FROM and
+	// WHERE. When the conditions mean the same rows in every session, the
+	// snapshot is returned too, so the checker can tell which rows the
+	// aggregate could not see.
+	preds, cols, ok := aggReads(s, cat, o, 0, false)
 	if !ok {
-		return &Plan{Kind: Untracked, Reason: "aggregate template error"}
+		if single {
+			return &Plan{Kind: Untracked, Reason: "aggregate template error"}
+		}
+		return &Plan{Kind: Untracked, Reason: "aggregate over a join or subquery"}
 	}
-	p := &Plan{Kind: AggRead, Groups: []Group{{Table: tbl}}, Hidden: 1, Preds: []Pred{{Table: tbl, Col: 0}}}
-	s.TargetList = append(s.TargetList, target)
-
-	// When the condition means the same rows in every session, also return
-	// the snapshot, so the checker can tell which rows it could not see.
-	if !tbl.RowSecurity && deterministic(s.WhereClause, rv, tbl, false) {
-		if text, params, ok := condition(s.FromClause[0], s.WhereClause); ok {
-			if snap, ok := snapColumn(1); ok {
-				s.TargetList = append(s.TargetList, snap)
-				p.Preds[0].Text, p.Preds[0].Params = text, params
-				p.Snap, p.Hidden = 2, 2
+	p := &Plan{Kind: AggRead, Hidden: len(cols), Preds: preds}
+	for _, pr := range preds {
+		p.Groups = append(p.Groups, Group{Table: pr.Table})
+	}
+	s.TargetList = append(s.TargetList, cols...)
+	for _, pr := range preds {
+		if pr.Text == "" {
+			continue
+		}
+		if snap, ok := snapColumn(len(cols)); ok {
+			s.TargetList = append(s.TargetList, snap)
+			p.Snap, p.Hidden = len(cols)+1, len(cols)+1
+		} else {
+			for i := range p.Preds {
+				p.Preds[i].Text, p.Preds[i].Params = "", nil
 			}
 		}
+		break
 	}
 	return p
 }

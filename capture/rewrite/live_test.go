@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"sort"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -127,5 +128,93 @@ func TestCappedAggregateOnPostgres(t *testing.T) {
 		if count != 50 || sum != 1275 || len(rows) != want {
 			t.Fatalf("limit %d: count %d sum %d listed %d, want 50, 1275 and %d", limit, count, sum, len(rows), want)
 		}
+	}
+}
+
+// An aggregate over a join gives the app the same result. The driving
+// table's rows are those of its own condition, and the joined rows are
+// listed without the joined table's own condition: here the open issue 3
+// too, as closing it would change the count. Set ISOWATCH_TEST_DSN to run
+// it.
+func TestJoinAggregateOnPostgres(t *testing.T) {
+	dsn := os.Getenv("ISOWATCH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ISOWATCH_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	sfx := fmt.Sprint(rand.Int63())
+	label, issue, il := "iw_label_"+sfx, "iw_issue_"+sfx, "iw_il_"+sfx
+	for _, q := range []string{
+		"CREATE TABLE " + label + " (id int PRIMARY KEY, num_closed_issues int NOT NULL DEFAULT 0)",
+		"CREATE TABLE " + issue + " (id int PRIMARY KEY, is_closed bool NOT NULL)",
+		"CREATE TABLE " + il + " (id int PRIMARY KEY, issue_id int NOT NULL, label_id int NOT NULL)",
+		"INSERT INTO " + label + " VALUES (1, 0), (2, 0)",
+		"INSERT INTO " + issue + " VALUES (1, true), (2, true), (3, false), (4, true)",
+		"INSERT INTO " + il + " VALUES (1, 1, 1), (2, 2, 1), (3, 3, 1), (4, 4, 2)",
+	} {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer conn.Exec(context.Background(), "DROP TABLE "+label+", "+issue+", "+il)
+	c := fakeCatalog{
+		"public." + label: {Schema: "public", Name: label, PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "num_closed_issues"}},
+		"public." + issue: {Schema: "public", Name: issue, PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "is_closed"}},
+		"public." + il:    {Schema: "public", Name: il, PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "issue_id", "label_id"}},
+	}
+	keys := func(hidden string) []string {
+		var rows [][]string
+		if err := json.Unmarshal([]byte(hidden), &rows); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range rows {
+			out = append(out, r[1])
+		}
+		sort.Strings(out)
+		return out
+	}
+	count := "SELECT count(*) FROM " + il + " JOIN " + issue + " ON " + il + ".issue_id = " + issue + ".id WHERE " + il + ".label_id = $1 AND is_closed"
+	for _, limit := range []int{0, 2} {
+		p := MakeWith(count, c, Options{MaxAggRows: limit})
+		if p.Kind != AggRead || p.Snap != 3 || len(p.Preds) != 2 {
+			t.Fatalf("plan %+v", p)
+		}
+		var n int
+		var drive, joined, snap string
+		if err := conn.QueryRow(ctx, p.SQL, 1).Scan(&n, &drive, &joined, &snap); err != nil {
+			t.Fatalf("%s: %v", p.SQL, err)
+		}
+		d, j := keys(drive), keys(joined)
+		if limit == 0 && (n != 2 || fmt.Sprint(d) != "[1 2 3]" || fmt.Sprint(j) != "[1 2 3]") {
+			t.Fatalf("count %d, %s rows %v, %s rows %v", n, il, d, issue, j)
+		}
+		if limit > 0 && (n != 2 || len(d) != limit || len(j) != limit) {
+			t.Fatalf("limit %d: count %d, listed %v and %v", limit, n, d, j)
+		}
+		if !regexp.MustCompile(`^\d+:\d+:[\d,]*$`).MatchString(snap) {
+			t.Fatalf("snapshot %q", snap)
+		}
+	}
+
+	p := Make("UPDATE "+label+" SET num_closed_issues = ("+count+") WHERE id = $1", c)
+	if p.Kind != Write || p.Hidden != 7 || len(p.Preds) != 2 {
+		t.Fatalf("plan %+v", p)
+	}
+	var oldX, oldID, newX, newID, drive, joined, snap string
+	if err := conn.QueryRow(ctx, p.SQL, 1).Scan(&oldX, &oldID, &newX, &newID, &drive, &joined, &snap); err != nil {
+		t.Fatalf("%s: %v", p.SQL, err)
+	}
+	var stored int
+	if err := conn.QueryRow(ctx, "SELECT num_closed_issues FROM "+label+" WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if d, j := keys(drive), keys(joined); stored != 2 || fmt.Sprint(d) != "[1 2 3]" || fmt.Sprint(j) != "[1 2 3]" {
+		t.Fatalf("stored %d, listed %v and %v", stored, d, j)
 	}
 }

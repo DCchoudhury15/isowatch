@@ -348,3 +348,100 @@ func TestAddEdgeKeepsRWVersion(t *testing.T) {
 		t.Fatalf("best = %+v", e)
 	}
 }
+
+// closePair is Gitea's close path with a join count: A closes issue 1 and
+// B issue 2, then each runs UPDATE label SET num_closed_issues = (SELECT
+// count(*) ... JOIN issue ...), which reads both issues. B could not see
+// A's close and replaced A's count. With oneStatement false, the reads
+// were made by an earlier statement instead.
+func closePair(oneStatement bool) (*history.Txn, *history.Txn) {
+	q := 1
+	if !oneStatement {
+		q = 2
+	}
+	stmts := []string{"UPDATE issue SET is_closed = true WHERE id = $1", "UPDATE label SET num_closed_issues = (SELECT count(*) FROM issue_label JOIN issue ON ...) WHERE id = $1", "SELECT * FROM issue"}
+	a := &history.Txn{ID: "A", Xids: []uint32{100}, Isolation: "read committed", Start: ms(0), Commit: ms(10), Statements: stmts,
+		Reads:  []history.Read{{Table: "issue", Key: "2", Xmin: 1, Stmt: q, Q: q}},
+		Writes: []history.Write{{Table: "issue", OldKey: "1", OldXmin: 1, NewKey: "1", NewXmin: 100, Stmt: 0, Q: 0}, {Table: "label", OldKey: "1", OldXmin: 1, NewKey: "1", NewXmin: 100, Stmt: 1, Q: 1}}}
+	b := &history.Txn{ID: "B", Xids: []uint32{101}, Isolation: "read committed", Start: ms(1), Commit: ms(20), Statements: stmts,
+		Reads:  []history.Read{{Table: "issue", Key: "1", Xmin: 1, Stmt: q, Q: q}},
+		Writes: []history.Write{{Table: "issue", OldKey: "2", OldXmin: 1, NewKey: "2", NewXmin: 101, Stmt: 0, Q: 0}, {Table: "label", OldKey: "1", OldXmin: 100, NewKey: "1", NewXmin: 101, Stmt: 1, Q: 1}}}
+	return a, b
+}
+
+// A count read and written by one statement, that missed a change to a
+// row it read, wrote a stale value: say so, and suggest locking the row it
+// writes, since the read cannot take a lock of its own. When the read was
+// an earlier statement, that is not known, and the usual text stays.
+func TestStaleValueFromOneStatement(t *testing.T) {
+	a, b := closePair(true)
+	c := New(Options{})
+	got := mustOne(t, append(c.Add(a), c.Add(b)...), GSingle)
+	if want := "Stale value written to label(1): txn B read issue(1) before txn A changed it, and in the same statement replaced txn A's version of label(1)"; !strings.HasPrefix(got.Summary, want) {
+		t.Fatalf("summary: %s", got.Summary)
+	}
+	if !strings.Contains(got.Fix, "Lock label(1) at the start of the transaction") || strings.Contains(got.Fix, "add FOR UPDATE to") {
+		t.Fatalf("fix: %s", got.Fix)
+	}
+
+	a, b = closePair(false)
+	c = New(Options{})
+	got = mustOne(t, append(c.Add(a), c.Add(b)...), GSingle)
+	if strings.HasPrefix(got.Summary, "Stale value") || !strings.Contains(got.Fix, `add FOR UPDATE to "SELECT * FROM issue"`) {
+		t.Fatalf("reads in another statement: %s\n%s", got.Summary, got.Fix)
+	}
+}
+
+// closeTxn closes issue `closes` and recounts label `label` in one
+// statement that read the given issue versions (key -> xmin).
+func closeTxn(id string, xid uint32, closes string, label string, labelOld uint32, read map[string]uint32, start, commit int) *history.Txn {
+	t := &history.Txn{ID: id, Xids: []uint32{xid}, Isolation: "read committed", Start: ms(start), Commit: ms(commit),
+		Statements: []string{"UPDATE issue SET is_closed = true WHERE id = $1", "UPDATE label SET num_closed_issues = (SELECT count(*) FROM issue_label JOIN issue ON ...) WHERE id = $1"},
+		Writes: []history.Write{{Table: "issue", OldKey: closes, OldXmin: 1, NewKey: closes, NewXmin: xid, Stmt: 0, Q: 0},
+			{Table: "label", OldKey: label, OldXmin: labelOld, NewKey: label, NewXmin: xid, Stmt: 1, Q: 1}}}
+	keys := make([]string, 0, len(read))
+	for k := range read {
+		keys = append(keys, k)
+	}
+	sortStrings(keys)
+	for _, k := range keys {
+		t.Reads = append(t.Reads, history.Read{Table: "issue", Key: k, Xmin: read[k], Stmt: 1, Q: 1})
+	}
+	return t
+}
+
+// Two recounts of label 1 that each missed the other's close, with a
+// third one writing the label between them: a write skew. Both write the
+// label, so locking it first is the fix, and the read inside the UPDATE
+// is not told to add FOR UPDATE.
+func TestWriteSkewFixLocksTheSharedRow(t *testing.T) {
+	a := closeTxn("A", 100, "1", "1", 1, map[string]uint32{"2": 1, "3": 1}, 0, 10)
+	cc := closeTxn("C", 102, "3", "1", 100, map[string]uint32{"1": 100, "2": 1}, 1, 20)
+	b := closeTxn("B", 101, "2", "1", 102, map[string]uint32{"1": 1, "3": 102}, 2, 30)
+	c := New(Options{})
+	var skew []Anomaly
+	for _, x := range []*history.Txn{a, cc, b} {
+		for _, an := range c.Add(x) {
+			if an.Kind == WriteSkew {
+				skew = append(skew, an)
+			}
+		}
+	}
+	if len(skew) != 1 {
+		t.Fatalf("want 1 write skew, got %+v", skew)
+	}
+	if f := skew[0].Fix; !strings.Contains(f, "Lock label(1) at the start of the transaction") || strings.Contains(f, "add FOR UPDATE to") {
+		t.Fatalf("fix: %s", f)
+	}
+}
+
+// Recounts of two different labels share no row, so no row is named.
+func TestWriteSkewFixWithoutASharedRow(t *testing.T) {
+	a := closeTxn("A", 100, "1", "1", 1, map[string]uint32{"2": 1}, 0, 10)
+	b := closeTxn("B", 101, "2", "2", 1, map[string]uint32{"1": 1}, 1, 20)
+	c := New(Options{})
+	got := mustOne(t, append(c.Add(a), c.Add(b)...), WriteSkew)
+	if f := got.Fix; !strings.Contains(f, "Lock one row that every one of these transactions changes") || strings.Contains(f, "add FOR UPDATE to") || strings.Contains(f, "label(") {
+		t.Fatalf("fix: %s", f)
+	}
+}

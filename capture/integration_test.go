@@ -967,3 +967,159 @@ func TestStaleCountRejectedAtRepeatableRead(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+// labelTables are Gitea's label, issue and issue_label tables, with label
+// 1 and issues 1 and 2. With closed, both issues are closed and neither
+// has the label yet; otherwise both are open and have it.
+func labelTables(t *testing.T, pool *pgxpool.Pool, closed bool) (label, issue, il string) {
+	t.Helper()
+	label = table(t, pool, "id int PRIMARY KEY, num_closed_issues int NOT NULL DEFAULT 0")
+	issue = table(t, pool, "id int PRIMARY KEY, is_closed bool NOT NULL")
+	il = table(t, pool, "id serial PRIMARY KEY, issue_id int NOT NULL, label_id int NOT NULL")
+	qs := []string{fmt.Sprintf("INSERT INTO %s VALUES (1, 0)", label)}
+	if closed {
+		qs = append(qs, fmt.Sprintf("INSERT INTO %s VALUES (1, true), (2, true)", issue))
+	} else {
+		qs = append(qs, fmt.Sprintf("INSERT INTO %s VALUES (1, false), (2, false)", issue),
+			fmt.Sprintf("INSERT INTO %s (issue_id, label_id) VALUES (1, 1), (2, 1)", il))
+	}
+	for _, q := range qs {
+		if _, err := pool.Exec(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return label, issue, il
+}
+
+// staleLabelCount runs Gitea's label path in two transactions at once.
+// With closing, A closes issue 1 and B issue 2; otherwise A adds the label
+// to issue 1 and B to issue 2. Then each recounts the label's closed
+// issues with a join, B's UPDATE waiting for A's lock on the label row.
+// With lockFirst both lock the label row before anything else. It returns
+// the stored count and the real one.
+func staleLabelCount(t *testing.T, m *Monitor, pool *pgxpool.Pool, label, issue, il string, closing, lockFirst bool) (stored, real int) {
+	t.Helper()
+	ctx := context.Background()
+	change := fmt.Sprintf("UPDATE %s SET is_closed = true WHERE id = $1", issue)
+	if !closing {
+		change = fmt.Sprintf("INSERT INTO %s (issue_id, label_id) VALUES ($1, 1)", il)
+	}
+	count := fmt.Sprintf(`SELECT count(*) FROM %[1]s INNER JOIN %[2]s ON %[1]s.issue_id = %[2]s.id WHERE %[2]s.is_closed = $1 AND %[1]s.label_id = $2`, il, issue)
+	recount := fmt.Sprintf(`UPDATE %s SET num_closed_issues = (%s) WHERE id = $3`, label, count)
+	lock := fmt.Sprintf("SELECT num_closed_issues FROM %s WHERE id = 1 FOR UPDATE", label)
+	a, err := m.Begin(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, WithName("label"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Begin(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, WithName("label"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lockFirst {
+		if _, err := a.Exec(ctx, lock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.Exec(ctx, change, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !lockFirst {
+		if _, err := b.Exec(ctx, change, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.Exec(ctx, recount, true, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		if lockFirst {
+			if _, err := b.Exec(ctx, lock); err != nil {
+				done <- err
+				return
+			}
+			if _, err := b.Exec(ctx, change, 2); err != nil {
+				done <- err
+				return
+			}
+		}
+		_, err := b.Exec(ctx, recount, true, 1, 1)
+		done <- err
+	}()
+	waitForLockWait(t, pool, label)
+	if err := a.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	q := fmt.Sprintf("SELECT num_closed_issues, (%s) FROM %s WHERE id = 1", strings.ReplaceAll(strings.ReplaceAll(count, "$1", "true"), "$2", "1"), label)
+	if err := pool.QueryRow(ctx, q).Scan(&stored, &real); err != nil {
+		t.Fatal(err)
+	}
+	return stored, real
+}
+
+// Gitea's closed issue count of a label, on a real server: two issues of
+// the label closed at once, and each count misses the other one. The
+// count's join lists the label's issues whether closed or not, so the
+// issue the other transaction closed is a row it read and that changed.
+func TestDetectsStaleJoinCountOnClose(t *testing.T) {
+	pool := testPool(t)
+	label, issue, il := labelTables(t, pool, false)
+	m, col := monitor(t, pool, label, issue, il)
+	stored, real := staleLabelCount(t, m, pool, label, issue, il, true, false)
+	if stored != 1 || real != 2 {
+		t.Fatalf("the race did not happen: stored %d, closed %d", stored, real)
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.GSingle || got[0].Phantom || got[0].Unexpected {
+		t.Fatalf("want 1 stale count, got %+v", got)
+	}
+	if want := fmt.Sprintf("Stale value written to public.%s(1): ", label); !strings.HasPrefix(got[0].Summary, want) || !strings.Contains(got[0].Summary, issue) {
+		t.Fatalf("summary: %s", got[0].Summary)
+	}
+	if s := m.Stats(); s.Untracked != 0 {
+		t.Fatalf("every statement should be tracked, stats %+v", s)
+	}
+}
+
+// The same count when the label is added to two closed issues at once:
+// each count misses the other's new issue_label row, a read by condition
+// on the join's driving table.
+func TestDetectsStaleJoinCountOnLabel(t *testing.T) {
+	pool := testPool(t)
+	label, issue, il := labelTables(t, pool, true)
+	m, col := monitor(t, pool, label, issue, il)
+	stored, real := staleLabelCount(t, m, pool, label, issue, il, false, false)
+	if stored != 1 || real != 2 {
+		t.Fatalf("the race did not happen: stored %d, labeled %d", stored, real)
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.GSingle || !got[0].Phantom || got[0].Unexpected {
+		t.Fatalf("want 1 stale count, got %+v", got)
+	}
+	if want := fmt.Sprintf("Stale value written to public.%s(1)", label); !strings.HasPrefix(got[0].Summary, want) {
+		t.Fatalf("summary: %s", got[0].Summary)
+	}
+}
+
+// Locking the label row first makes both runs take turns: the counts are
+// right and IsoWatch stays quiet.
+func TestLockedJoinRecountStaysQuiet(t *testing.T) {
+	for _, closing := range []bool{true, false} {
+		pool := testPool(t)
+		label, issue, il := labelTables(t, pool, !closing)
+		m, col := monitor(t, pool, label, issue, il)
+		stored, real := staleLabelCount(t, m, pool, label, issue, il, closing, true)
+		if stored != 2 || real != 2 {
+			t.Fatalf("closing %v: stored %d, real %d", closing, stored, real)
+		}
+		if got := col.all(); len(got) != 0 {
+			t.Fatalf("closing %v: got %+v", closing, got)
+		}
+	}
+}

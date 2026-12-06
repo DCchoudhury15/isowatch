@@ -177,9 +177,134 @@ func (c *Checker) describe(cyc []iedge) Anomaly {
 	for _, e := range cyc {
 		a.Steps = append(a.Steps, c.stepsFor(e)...)
 	}
-	a.Summary = summarize(a)
-	a.Fix = fixFor(a)
+	var h hint
+	if !a.Phantom {
+		h.rw, h.ww, h.stale = c.staleWrite(cyc)
+	}
+	h.lock, h.lockSQL, h.inWrite, h.haveLock = c.lockRow(cyc)
+	a.Summary = summarize(a, h)
+	a.Fix = fixFor(a, h)
 	return a
+}
+
+// hint is what describe finds in the checker's records for the summary and
+// the fix.
+type hint struct {
+	// stale: edge rw is a read that missed edge ww's writer's change, and
+	// edge ww is the same statement replacing that writer's version of
+	// another row (see staleWrite).
+	stale  bool
+	rw, ww int
+	// inWrite: a read that saw a version someone else was replacing was
+	// made by a statement that also wrote (lockSQL), so it cannot take a
+	// lock of its own. haveLock: that statement wrote lock, a row every
+	// transaction of the cycle writes, so locking it first makes them take
+	// turns (see lockRow).
+	inWrite  bool
+	lockSQL  string
+	lock     history.Version
+	haveLock bool
+}
+
+// readOf returns the transaction and statement run that made the read of
+// edge e (an rw or rw-pred edge).
+func (c *Checker) readOf(e iedge) (int32, int32, bool) {
+	if e.kind == kPRW {
+		if ti, cp, ok := c.predReadOf(e.from, e.vk); ok {
+			return ti, cp.stmt, true
+		}
+		return 0, 0, false
+	}
+	for _, ti := range c.nodeAt(e.from).txns {
+		for _, r := range c.txnAt(ti).reads {
+			if mkvid(r.row, r.xmin) == e.vk {
+				return ti, r.stmt, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// staleWrite finds, in a cycle, a transaction R that read a row before W
+// changed it (edge rw, R -> W) and then, in the same statement run,
+// replaced W's version of another row (edge ww, W -> R): UPDATE label SET
+// n = (SELECT count(*) ... JOIN issue ...) writing a count that misses an
+// issue W closed. The value R wrote was computed from what it read, so it
+// is stale.
+func (c *Checker) staleWrite(cyc []iedge) (rw, ww int, ok bool) {
+	for i, e := range cyc {
+		if e.kind != kRW {
+			continue
+		}
+		ti, stmt, ok := c.readOf(e)
+		if !ok {
+			continue
+		}
+		for j, o := range cyc {
+			if o.kind != kWW || o.from != e.to || o.to != e.from {
+				continue
+			}
+			for _, w := range c.txnAt(ti).writes {
+				if v, ok := w.replaced(); ok && v == o.vk && w.stmt == stmt {
+					return i, j, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// lockRow finds a read in the cycle that saw a version someone else was
+// replacing, made by a statement that also wrote: UPDATE label SET n =
+// (SELECT count(*) ...) reads issues and writes the label. Such a read
+// cannot take a lock of its own (inWrite). When that statement wrote a
+// row that every transaction of the cycle writes, locking that row at the
+// start of the transaction makes them take turns (ok).
+func (c *Checker) lockRow(cyc []iedge) (row history.Version, sql string, inWrite, ok bool) {
+	for _, e := range cyc {
+		if e.kind != kRW && e.kind != kPRW {
+			continue
+		}
+		ti, stmt, found := c.readOf(e)
+		if !found {
+			continue
+		}
+		tr := c.txnAt(ti)
+		for _, w := range tr.writes {
+			if w.stmt != stmt {
+				continue
+			}
+			if !inWrite {
+				inWrite, sql = true, tr.t.Statement(int(w.q))
+			}
+			r, v, has := w.newRow, w.newXmin, w.newXmin != 0
+			if !has {
+				r, v, has = w.oldRow, w.oldXmin, w.oldXmin != 0
+			}
+			if has && c.allWrite(cyc, r) {
+				return c.version(mkvid(r, v)), tr.t.Statement(int(w.q)), true, true
+			}
+		}
+	}
+	return history.Version{}, sql, inWrite, false
+}
+
+// allWrite reports whether every node of the cycle wrote row r.
+func (c *Checker) allWrite(cyc []iedge, r uint32) bool {
+	for _, e := range cyc {
+		wrote := false
+		for _, ti := range c.nodeAt(e.from).txns {
+			for _, w := range c.txnAt(ti).writes {
+				if (w.oldXmin != 0 && w.oldRow == r) || (w.newXmin != 0 && w.newRow == r) {
+					wrote = true
+				}
+			}
+		}
+		if !wrote {
+			return false
+		}
+	}
+	return true
 }
 
 // stepsFor explains one edge: what its two transactions did to the version
@@ -275,9 +400,21 @@ func quoteList(xs []string) string {
 }
 
 // fixFor suggests a fix in plain English.
-func fixFor(a Anomaly) string {
+func fixFor(a Anomaly, h hint) string {
 	if a.Phantom {
-		return phantomFix(a)
+		return phantomFix(a, h)
+	}
+	if h.inWrite && !h.haveLock && (a.Kind == GSingle || a.Kind == WriteSkew || a.Kind == G2Item) {
+		return fmt.Sprintf("The read %s is part of a statement that writes, so it cannot take a lock of its own. "+
+			"Lock one row that every one of these transactions changes at the start of the transaction (SELECT ... FOR UPDATE), so they run one at a time. "+
+			"Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001.", quoteList([]string{h.lockSQL}))
+	}
+	if h.haveLock && (a.Kind == GSingle || a.Kind == WriteSkew || a.Kind == G2Item) {
+		x := h.lock
+		return fmt.Sprintf("The read %s is part of the statement that writes %s(%s), so it cannot take a lock of its own. "+
+			"Lock %s(%s) at the start of the transaction (SELECT ... FROM %s WHERE ... FOR UPDATE), so every transaction that changes it runs one at a time and reads after the one before it committed. "+
+			"Or keep the stored value with a relative update (for example SET n = n + 1) instead of computing it again. Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001.",
+			quoteList([]string{h.lockSQL}), x.Table, x.Key, x.Table, x.Key, x.Table)
 	}
 	reads := staleReads(a)
 	lock := "Lock the rows when you read them (SELECT ... FOR UPDATE)"
@@ -314,14 +451,18 @@ func forbids(iso string, k Kind) bool {
 // phantomFix suggests a fix for a cycle with a read by condition. Locking
 // the rows read does not help there: the row that was missed did not exist
 // for the reader yet.
-func phantomFix(a Anomaly) string {
+func phantomFix(a Anomaly, h hint) string {
 	lock := "Before the read, lock one row that every transaction changing this group of rows also locks or updates (SELECT ... FOR UPDATE on the parent row), so they run one at a time."
+	row, found := h.lock, h.haveLock
 	for _, e := range a.Edges {
 		if e.Kind == WW {
-			lock = fmt.Sprintf("Lock %s(%s) before the read, at the start of the transaction (SELECT ... FROM %s WHERE ... FOR UPDATE), so every transaction that changes it and its rows in %s runs one at a time.",
-				e.Version.Table, e.Version.Key, e.Version.Table, missedTable(a))
+			row, found = e.Version, true
 			break
 		}
+	}
+	if found {
+		lock = fmt.Sprintf("Lock %s(%s) before the read, at the start of the transaction (SELECT ... FROM %s WHERE ... FOR UPDATE), so every transaction that changes it and its rows in %s runs one at a time.",
+			row.Table, row.Key, row.Table, missedTable(a))
 	}
 	reads := staleReads(a)
 	what := "A read by condition"
@@ -497,7 +638,7 @@ func label(t *history.Txn) string {
 	return "txn " + shortID(t.ID)
 }
 
-func summarize(a Anomaly) string {
+func summarize(a Anomaly, h hint) string {
 	if len(a.Txns) == 0 {
 		return string(a.Kind)
 	}
@@ -518,6 +659,12 @@ func summarize(a Anomaly) string {
 		s = fmt.Sprintf("Circular information flow (G1c) across %d transactions. PostgreSQL should prevent this.", len(a.Txns))
 	case G0:
 		s = fmt.Sprintf("Dirty write cycle (G0) across %d transactions. PostgreSQL should prevent this.", len(a.Txns))
+	}
+	if h.stale && h.rw < len(a.Txns) {
+		x, y := a.Edges[h.ww].Version, a.Edges[h.rw].Version
+		reader, writer := label(a.Txns[h.rw]), label(a.Txns[(h.rw+1)%len(a.Txns)])
+		s = fmt.Sprintf("Stale value written to %s(%s): %s read %s(%s) before %s changed it, and in the same statement replaced %s's version of %s(%s), so %s's change to it is lost.",
+			x.Table, x.Key, reader, y.Table, y.Key, writer, writer, x.Table, x.Key, writer)
 	}
 	if a.Phantom {
 		if p := phantomSummary(a); p != "" {

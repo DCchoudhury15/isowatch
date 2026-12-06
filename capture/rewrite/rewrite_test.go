@@ -58,7 +58,13 @@ func TestPlans(t *testing.T) {
 		{"aggregate composite key", "SELECT count(*) FROM seats WHERE show_id = 1", AggRead,
 			"SELECT count(*), (SELECT COALESCE(json_agg(json_build_array(seats.xmin::text, seats.show_id::text, seats.seat_no::text)), '[]'::pg_catalog.json) FROM seats WHERE show_id = 1)::text, pg_current_snapshot()::text FROM seats WHERE show_id = 1", 2},
 		{"aggregate with filter", "SELECT count(*) FILTER (WHERE balance > 0) FROM accounts", Untracked, "", 0},
-		{"aggregate over a join", "SELECT count(*) FROM accounts a JOIN seats s ON s.show_id = a.id", Untracked, "", 0},
+		{"aggregate over a join", "SELECT count(*) FROM accounts a JOIN seats s ON s.show_id = a.id", AggRead,
+			"SELECT count(*), (SELECT COALESCE(json_agg(json_build_array(s.xmin::text, s.show_id::text, s.seat_no::text)), '[]'::pg_catalog.json) FROM seats s)::text, " +
+				"(SELECT COALESCE(json_agg(json_build_array(_isowatch_rows.c0, _isowatch_rows.c1)), '[]'::pg_catalog.json) FROM (SELECT DISTINCT a.xmin::text AS c0, a.id::text AS c1 FROM seats s, accounts a WHERE s.show_id = a.id) _isowatch_rows)::text, " +
+				"pg_current_snapshot()::text FROM accounts a JOIN seats s ON s.show_id = a.id", 3},
+		{"aggregate over an outer join", "SELECT count(*) FROM accounts a LEFT JOIN seats s ON s.show_id = a.id", Untracked, "", 0},
+		{"aggregate over a join with no join condition", "SELECT count(*) FROM accounts a, seats s WHERE a.id = 1", Untracked, "", 0},
+		{"aggregate over three tables", "SELECT count(*) FROM accounts a JOIN seats s ON s.show_id = a.id JOIN seats t ON t.show_id = a.id", Untracked, "", 0},
 		{"aggregate with volatile where", "SELECT count(*) FROM accounts WHERE random() < 0.5", Untracked, "", 0},
 		{"aggregate not watched", "SELECT count(*) FROM users", Untracked, "", 0},
 		{"aggregate grouped", "SELECT count(*) FROM accounts GROUP BY id", Untracked, "", 0},
@@ -168,11 +174,18 @@ func TestAggregateCap(t *testing.T) {
 
 // Tables for the condition tests, with their columns, like Gitea's.
 var condCat = fakeCatalog{
-	"public.issue":   {Schema: "public", Name: "issue", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "num_comments", "is_closed"}},
-	"public.comment": {Schema: "public", Name: "comment", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "issue_id", "type", "created"}},
-	"public.notes":   {Schema: "public", Name: "notes", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "owner"}, RowSecurity: true},
-	"public.nocols":  {Schema: "public", Name: "nocols", PK: []string{"id"}, Unqualified: true},
+	"public.issue":       {Schema: "public", Name: "issue", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "num_comments", "is_closed"}},
+	"public.comment":     {Schema: "public", Name: "comment", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "issue_id", "type", "created"}},
+	"public.notes":       {Schema: "public", Name: "notes", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "owner"}, RowSecurity: true},
+	"public.nocols":      {Schema: "public", Name: "nocols", PK: []string{"id"}, Unqualified: true},
+	"public.label":       {Schema: "public", Name: "label", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "num_issues", "num_closed_issues"}},
+	"public.issue_label": {Schema: "public", Name: "issue_label", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "issue_id", "label_id"}},
 }
+
+// The condition of Gitea's label counts. The join's condition on
+// issue_label has the same text as the plain count's, so either one's
+// rows show which rows match the other.
+const labelCond = "SELECT 1 FROM public.issue_label WHERE label_id = $1"
 
 // An aggregate subquery in an UPDATE becomes a read by condition when it
 // means the same rows in every session; otherwise the UPDATE is tracked
@@ -187,22 +200,22 @@ func TestConditions(t *testing.T) {
 	}{
 		{"gitea comment count",
 			`UPDATE "issue" SET "num_comments"=(SELECT count(*) FROM "comment" WHERE "issue_id"=$1 AND "type" IN ($2,$3)) WHERE "id"=$4`,
-			[]string{"SELECT 1 FROM comment WHERE issue_id = $1 AND type IN ($2, $3)"}, [][]int{{1, 2, 3}}, 6},
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1 AND type IN ($2, $3)"}, [][]int{{1, 2, 3}}, 6},
 		{"parameters numbered in order",
 			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE type = $3 AND issue_id = $1) WHERE id = $1`,
-			[]string{"SELECT 1 FROM comment WHERE type = $1 AND issue_id = $2"}, [][]int{{3, 1}}, 6},
+			[]string{"SELECT 1 FROM public.comment WHERE type = $1 AND issue_id = $2"}, [][]int{{3, 1}}, 6},
 		{"qualified by its own alias",
 			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment c WHERE c.issue_id = 5) WHERE id = 5`,
-			[]string{"SELECT 1 FROM comment c WHERE c.issue_id = 5"}, [][]int{nil}, 6},
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = 5"}, [][]int{nil}, 6},
 		{"inside an expression",
 			`UPDATE issue SET num_comments = coalesce((SELECT max(id) FROM comment WHERE issue_id = $1), 0) + 1 WHERE id = $1`,
-			[]string{"SELECT 1 FROM comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
 		{"two subqueries",
 			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1), is_closed = (SELECT count(*) FROM comment WHERE issue_id = $1 AND type = 2) > 0 WHERE id = $1`,
-			[]string{"SELECT 1 FROM comment WHERE issue_id = $1", "SELECT 1 FROM comment WHERE issue_id = $1 AND type = 2"}, [][]int{{1}, {1}}, 7},
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1", "SELECT 1 FROM public.comment WHERE issue_id = $1 AND type = 2"}, [][]int{{1}, {1}}, 7},
 		{"in a delete condition",
 			`DELETE FROM issue WHERE id = $1 AND (SELECT count(*) FROM comment WHERE issue_id = $1) = 0`,
-			[]string{"SELECT 1 FROM comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
 		{"correlated by name", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE comment.issue_id = issue.id) WHERE id = $1`, nil, nil, 4},
 		{"correlated by a bare outer column", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = num_comments) WHERE id = $1`, nil, nil, 4},
 		{"columns not known", `UPDATE issue SET num_comments = (SELECT count(*) FROM nocols WHERE id > 1) WHERE id = $1`, nil, nil, 4},
@@ -215,12 +228,45 @@ func TestConditions(t *testing.T) {
 		{"limit", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = $1 LIMIT 1) WHERE id = $1`, nil, nil, 4},
 		{"unknown function", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE my_func(type)) WHERE id = $1`, nil, nil, 4},
 		{"immutable function", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE lower(type) = $2) WHERE id = $1`,
-			[]string{"SELECT 1 FROM comment WHERE lower(type) = $1"}, [][]int{{2}}, 6},
+			[]string{"SELECT 1 FROM public.comment WHERE lower(type) = $1"}, [][]int{{2}}, 6},
 
-		{"select count", `SELECT count(*) FROM comment WHERE issue_id = $1`, []string{"SELECT 1 FROM comment WHERE issue_id = $1"}, [][]int{{1}}, 2},
+		{"gitea closed issues of a label",
+			`UPDATE "label" SET "num_closed_issues"=(SELECT count(*) FROM "issue_label" INNER JOIN "issue" ON issue_label.issue_id = issue.id WHERE "issue"."is_closed"=$1 AND "issue_label"."label_id"=$2) WHERE "id"=$3`,
+			[]string{labelCond, ""}, [][]int{{2}, nil}, 7},
+		{"gitea label counts",
+			`UPDATE label SET num_issues = (SELECT count(*) FROM issue_label WHERE label_id = $1), num_closed_issues = (SELECT count(*) FROM issue_label INNER JOIN issue ON issue_label.issue_id = issue.id WHERE issue_label.label_id = $2 AND issue.is_closed = $3) WHERE id = $4`,
+			[]string{labelCond, labelCond, ""}, [][]int{{1}, {2}, nil}, 8},
+		{"join written the other way round",
+			`UPDATE label SET num_closed_issues = (SELECT count(*) FROM issue JOIN issue_label ON issue.id = issue_label.issue_id WHERE issue.is_closed AND issue_label.label_id = $1) WHERE id = $1`,
+			[]string{labelCond, ""}, [][]int{{1}, nil}, 7},
+		{"join with aliases and bare names",
+			`UPDATE label SET num_closed_issues = (SELECT count(*) FROM issue_label il, issue i WHERE il.issue_id = i.id AND label_id = $1 AND is_closed) WHERE id = $1`,
+			[]string{labelCond, ""}, [][]int{{1}, nil}, 7},
+		{"join pinned by a value",
+			`UPDATE label SET num_issues = (SELECT count(*) FROM comment JOIN issue_label ON comment.issue_id = issue_label.issue_id WHERE issue_label.label_id = $1) WHERE id = $1`,
+			[]string{labelCond, ""}, [][]int{{1}, nil}, 7},
+		{"join filtered on the joined table",
+			`UPDATE label SET num_issues = (SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE issue.is_closed = $1) WHERE id = $2`,
+			[]string{"SELECT 1 FROM public.issue WHERE is_closed = $1", ""}, [][]int{{1}, nil}, 7},
+		{"join with now on the other table",
+			`UPDATE issue SET num_comments = (SELECT count(*) FROM comment JOIN issue_label ON comment.issue_id = issue_label.issue_id WHERE issue_label.label_id = $1 AND comment.created > now()) WHERE id = $1`,
+			[]string{labelCond, ""}, [][]int{{1}, nil}, 7},
+		{"join with now on the driving table", `UPDATE label SET num_issues = (SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE issue_label.label_id = $1 AND issue_label.id > extract(epoch from now())) WHERE id = $1`, nil, nil, 4},
+		{"join with an ambiguous bare name", `UPDATE label SET num_issues = (SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE id = $1) WHERE id = $1`, nil, nil, 4},
+		{"join correlated with the outer table", `UPDATE label SET num_issues = (SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE issue_label.label_id = label.id) WHERE id = $1`, nil, nil, 4},
+		{"join with a bare outer column", `UPDATE label SET num_issues = (SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE issue_label.label_id = num_closed_issues) WHERE id = $1`, nil, nil, 4},
+		{"left join", `UPDATE label SET num_issues = (SELECT count(*) FROM issue_label LEFT JOIN issue ON issue_label.issue_id = issue.id WHERE issue_label.label_id = $1) WHERE id = $1`, nil, nil, 4},
+		{"join using", `UPDATE label SET num_issues = (SELECT count(*) FROM issue_label JOIN comment USING (issue_id) WHERE issue_label.label_id = $1) WHERE id = $1`, nil, nil, 4},
+		{"join with row level security", `UPDATE label SET num_issues = (SELECT count(*) FROM notes JOIN issue_label ON notes.id = issue_label.issue_id WHERE notes.owner = $1) WHERE id = $1`, nil, nil, 4},
+
+		{"select count", `SELECT count(*) FROM comment WHERE issue_id = $1`, []string{"SELECT 1 FROM public.comment WHERE issue_id = $1"}, [][]int{{1}}, 2},
 		{"select count with now", `SELECT count(*) FROM comment WHERE created > now()`, []string{""}, [][]int{nil}, 1},
 		{"select count with row level security", `SELECT count(*) FROM notes`, []string{""}, [][]int{nil}, 1},
-		{"select count of all rows", `SELECT count(*) FROM comment`, []string{"SELECT 1 FROM comment"}, [][]int{nil}, 2},
+		{"select count of all rows", `SELECT count(*) FROM comment`, []string{"SELECT 1 FROM public.comment"}, [][]int{nil}, 2},
+		{"select count over a join", `SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE label_id = $1 AND is_closed`,
+			[]string{labelCond, ""}, [][]int{{1}, nil}, 3},
+		{"select count over a join with now", `SELECT count(*) FROM issue_label JOIN issue ON issue_label.issue_id = issue.id WHERE label_id = $1 AND issue_label.id > extract(epoch from now())`,
+			[]string{"", ""}, [][]int{nil, nil}, 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
