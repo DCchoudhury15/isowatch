@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,13 +26,26 @@ func load(args []string) error {
 		return err
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
+	// Why requests failed, so a failure in the demo is explained.
+	var mu sync.Mutex
+	failures := map[string]int{}
 	post := func(path string) bool {
 		resp, err := client.Post(*base+path, "", nil)
 		if err != nil {
+			mu.Lock()
+			failures[err.Error()]++
+			mu.Unlock()
 			return false
 		}
-		resp.Body.Close()
-		return resp.StatusCode < 300
+		defer resp.Body.Close()
+		if resp.StatusCode < 300 {
+			return true
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		mu.Lock()
+		failures[fmt.Sprintf("%d %s", resp.StatusCode, strings.TrimSpace(string(body)))]++
+		mu.Unlock()
+		return false
 	}
 	if !post("/reset") {
 		return fmt.Errorf("cannot reach %s, is the demo running?", *base)
@@ -91,6 +107,17 @@ func load(args []string) error {
 	}
 
 	fmt.Printf("\n%d deposits of 1 succeeded in %s\n", ok.Load(), time.Since(start).Round(time.Millisecond))
+	if len(failures) > 0 {
+		reasons := make([]string, 0, len(failures))
+		for r := range failures {
+			reasons = append(reasons, r)
+		}
+		sort.Slice(reasons, func(i, j int) bool { return failures[reasons[i]] > failures[reasons[j]] })
+		fmt.Println("  failed requests:")
+		for _, r := range reasons {
+			fmt.Printf("    %d x %s\n", failures[r], r)
+		}
+	}
 	fmt.Printf("  balance should be: %d\n", ok.Load())
 	fmt.Printf("  balance is:        %d\n", st.Balances[1])
 	fmt.Printf("  deposits lost:     %d\n", ok.Load()-int64(st.Balances[1]))

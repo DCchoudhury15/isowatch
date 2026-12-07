@@ -113,6 +113,10 @@ func serve(args []string) error {
 		Tables:  []string{"accounts", "doctors"},
 		Sink:    sinks,
 		KeyMode: capture.RawKeys, // demo keys are not sensitive
+		// Every demo deposit holds the one hot row for -race-window, 20 at
+		// once, which is far hotter than most apps: with the default 20
+		// retries, a few protected deposits gave up with error 40001.
+		MaxRetries: 100,
 	})
 	if err != nil {
 		return err
