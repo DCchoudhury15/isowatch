@@ -97,6 +97,23 @@ collector image are released together with the same version. See
   the start of the transaction instead of "add FOR UPDATE" to the
   `UPDATE`. A row is only named when every transaction of the cycle writes
   it.
+- `SELECT` with `GROUP BY` or `HAVING` (without `LIMIT`) is tracked: one
+  hidden column lists the rows the groups were built from, with the
+  snapshot when the condition can be used, in the first row of the result
+  only. Aggregates over outer joins, `USING`, `NATURAL JOIN` or three or
+  more tables record the rows of each watched table as plain reads.
+- `INSERT`, `UPDATE` and `DELETE` inside `WITH` are tracked
+  (`rewrite.Plan.WriteLists`), and so is the main query of a `WITH`
+  statement when it would be tracked on its own. Reads inside a `WITH`
+  query are not followed. On Listmonk, tracked statements went from 34% to
+  79%.
+- `capture`: less work per statement in the app. Keys are hashed from the
+  bytes PostgreSQL sent without building strings first (the keys are the
+  same as before), a read and a write of the same row hash the key once,
+  and lists of rows are read by a small parser instead of
+  `encoding/json`. Recording a read and an update: 3.3 to 1.5
+  microseconds, 32 to 11 allocations. Recording a count over 1,000 rows:
+  1.8 to 0.5 ms.
 - `checker`: `Options.Compact` drops each transaction's reads and writes
   once the checker has its own copy, and copies the strings it keeps out of
   the history string they came in. The collector and the proxy's `log` sink

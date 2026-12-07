@@ -18,9 +18,11 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 | Statement | Why |
 |---|---|
-| `SELECT` with `GROUP BY`, `HAVING`, `DISTINCT` or window functions | Adding a plain column would break the query |
-| Aggregates (`count`, `sum`, ...) over a subquery, an outer join or three or more tables, with `FILTER`, or with a volatile function such as `random()` in `WHERE` | See "Aggregates" below |
-| `SELECT` with `WITH`, `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `SELECT INTO` | Table names may refer to something else; kept simple on purpose |
+| `SELECT` with `DISTINCT` or window functions | Adding a plain column would break the query |
+| `GROUP BY` or `HAVING` together with `LIMIT`, `OFFSET`, `DISTINCT`, `FILTER`, a window function or a volatile function | See "GROUP BY and HAVING" below |
+| Aggregates (`count`, `sum`, ...) over only a subquery or a join with its own alias, with `FILTER`, or with a volatile function such as `random()` | See "Aggregates" below |
+| Reads inside a `WITH` query, and `WITH RECURSIVE` | See "WITH queries" below |
+| `SELECT` with `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `SELECT INTO` | Kept simple on purpose |
 | Watched tables inside subqueries, or behind a join that has its own alias | Only tables directly in `FROM` (including plain joins) are tracked. One exception: an aggregate subquery in an `UPDATE`'s `SET` or `WHERE`, or a `DELETE`'s `WHERE`, is tracked as a read by condition when it meets the rules below |
 | `MERGE` | Not supported yet |
 | Rows read by `INSERT ... SELECT` or by `UPDATE ... FROM` | The write is tracked, the extra read is not |
@@ -47,14 +49,35 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 An aggregate over one watched table, like `SELECT count(*) FROM doctors WHERE on_call`, is tracked by adding one hidden column: a subquery with the same `FROM` and `WHERE` that lists the version of every row the aggregate read. It is part of the same statement, so PostgreSQL runs it on the same snapshot. An aggregate over two tables joined by an inner join is tracked too, see "Aggregates over a join".
 
-That is only safe when running the `WHERE` clause twice gives the same rows, so these shapes stay untracked:
+An aggregate over other joins (`LEFT`, `RIGHT`, `FULL`, `USING`, `NATURAL`, three or more tables, or a subquery next to a watched table in `FROM`) gets one list for each watched table directly in its `FROM`: the rows of that table that its `FROM` and `WHERE` give, each once. These are recorded as plain reads, without a condition, so a row another transaction was inserting is not seen there. The tables inside a subquery are not followed.
 
-* aggregates over a subquery, an outer join (`LEFT`, `RIGHT`, `FULL`), `JOIN ... USING`, `NATURAL JOIN`, a join with its own alias, or three or more tables,
+That is only safe when running the `FROM` and `WHERE` twice gives the same rows, so these shapes stay untracked:
+
+* aggregates over only a subquery, or over a join with its own alias,
 * `FILTER (WHERE ...)`, which reads rows it then ignores,
 * a volatile function (`random()`, `nextval()`, `clock_timestamp()`, ...) anywhere in the query,
-* `GROUP BY`, `HAVING`, `DISTINCT` and window functions.
+* `DISTINCT` and window functions.
 
 The hidden column lists the matching rows, but at most one more than `Config.MaxReads` (10,001 by default): the list is picked with `LIMIT`, so PostgreSQL stops early. A `count(*)` over a big table then costs about the same as without IsoWatch, plus up to about 350 KB of hidden column. Rows past the limit are not tracked, and the transaction is counted in `mon.Stats().ReadsCut`.
+
+## GROUP BY and HAVING
+
+A `SELECT` with `GROUP BY` or `HAVING` returns groups, not rows, so no row can carry its own version. Without `LIMIT`, such a query reads every row its `FROM` and `WHERE` give, so IsoWatch lists them the same way as for an aggregate: one hidden column with a copy of the `FROM` and `WHERE`, and the snapshot when the condition can be used (see "Reads by condition"). The list is the same for every group, so it is sent only in the first row of the result (`CASE WHEN row_number() OVER () = 1 THEN ... END`), and PostgreSQL builds it once.
+
+Not tracked: `GROUP BY` with `LIMIT` or `OFFSET` (PostgreSQL may stop before it read every row, so a copy could list rows that were never read), and with `DISTINCT`, `FILTER`, a window function or a volatile function.
+
+## WITH queries
+
+A `WITH` query (`WITH x AS (...) SELECT ...`) is tracked in two ways:
+
+* **The main query** is tracked as if the `WITH` were not there, when it would be tracked on its own. A table whose name is also the name of a `WITH` query is not matched, since there the name means the `WITH` query.
+* **An `INSERT`, `UPDATE` or `DELETE` inside `WITH`** on a watched table gets the usual hidden `RETURNING` columns. The main query then lists the rows it wrote, in one more hidden column: `(SELECT json_agg(...) FROM x)`. PostgreSQL always runs such a write to the end, even when the main query reads none of its rows, so the list is exact. This is how Listmonk writes most of its changes, for example `WITH sub AS (INSERT INTO subscribers ... RETURNING id) INSERT INTO subscriber_lists ...`.
+
+Not tracked:
+
+* **Reads inside a `WITH` query** (`WITH x AS (SELECT ... FROM accounts)`). PostgreSQL can push the main query's conditions into it, so it may read fewer rows than a copy of it would list. Listing a read that did not happen could report an anomaly that did not happen, so these reads are left out. A statement whose main query reads only such `WITH` queries is counted as untracked, with the reason "WITH query".
+* **A write inside `WITH` whose rows the main query reads with `*`** (`SELECT * FROM x`, `x.*`, or `x` as a whole row): the hidden columns would show up in those rows. The write is run unchanged and not recorded, while the rest of the statement is still tracked and counted as tracked.
+* `WITH RECURSIVE`, and a `WITH` inside a `WITH` query.
 
 ## Reads by condition
 

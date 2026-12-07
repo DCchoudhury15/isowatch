@@ -27,6 +27,8 @@ IsoWatch wraps your pgx transaction. For each statement on a watched table it ad
 | `SELECT count(*) FROM doctors WHERE on_call` | `SELECT count(*), (SELECT json_agg(...) FROM doctors WHERE on_call)::text, pg_current_snapshot()::text FROM doctors WHERE on_call`: every row the count read, and the snapshot (see 5b) |
 | `UPDATE issue SET n = (SELECT count(*) FROM comment WHERE issue_id = $1) WHERE id = $1` | the `RETURNING` above, plus the rows of a copy of the count and the snapshot |
 | `SELECT count(*) FROM issue_label JOIN issue ON ... WHERE label_id = $1 AND is_closed` | two lists: the `issue_label` rows of the label, and the issues they join to, closed or not (see 5c) |
+| `SELECT owner, sum(balance) FROM accounts GROUP BY owner` | a list of every row the groups were built from, and the snapshot, in the first row of the result only |
+| `WITH s AS (INSERT INTO subscribers ... RETURNING id) INSERT INTO subscriber_lists SELECT s.id, ...` | the `RETURNING` columns inside `s`, and a list of the rows `s` wrote: `(SELECT json_agg(...) FROM s)` |
 
 `RETURNING old.xmin` is new in PostgreSQL 18. It tells us exactly which version an update or delete replaced.
 

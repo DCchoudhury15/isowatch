@@ -119,13 +119,13 @@ IsoWatch adds hidden columns to the SQL it understands. A statement it cannot re
 fmt.Print(mon.CoverageReport())
 ```
 
-Real output:
+Example output:
 
 ```text
 isowatch: tracked 87% of statements on watched tables (80 of 91)
-untracked: 10 GROUP BY or HAVING, 1 WITH query
+untracked: 10 GROUP BY with LIMIT, 1 WITH query
 top untracked statements:
-    10  GROUP BY or HAVING: SELECT owner, sum(balance) FROM accounts WHERE balance > $1 GROUP BY owner
+    10  GROUP BY with LIMIT: SELECT owner, sum(balance) FROM accounts WHERE balance > $1 GROUP BY owner LIMIT $2
      1  WITH query: WITH rich AS (SELECT id FROM accounts WHERE balance > $1) SELECT count(*) FROM rich
 not watched: public.events (no primary key)
 ```

@@ -128,6 +128,17 @@ The new checker was compared with the previous one on 214,848 random transaction
 
 So about 20 to 55 microseconds per transaction here. Most of that is the extra columns on each statement and parsing SQL the first time it is seen (plans are cached afterwards). Over a real network the database round trip is larger, so the percentage would be smaller. Measure it in your own setup before using it in production.
 
+**Capture work in the app, without the database** (`go test -bench Record ./capture/`): what IsoWatch does with the hidden columns of each row. Same machine, old and new code alternating, 8 runs each on one CPU, median:
+
+| Case | Before | After |
+|---|---|---|
+| Read one row and update it (hashed keys, the default) | 3.3 microseconds, 32 allocations | 1.5 microseconds, 11 allocations |
+| The same with `RawKeys` | 1.1 microseconds, 17 allocations | 0.8 microseconds, 11 allocations |
+| A count over 1,000 rows (its list of rows becomes 1,000 reads) | 1.8 ms, 16,013 allocations | 0.5 ms, 1,040 allocations |
+| Reading a list of 1,000 rows (`BenchmarkRowList`) | 0.76 ms with `encoding/json`, 9,005 allocations | 0.03 ms, no allocations |
+
+How: keys are hashed straight from the bytes PostgreSQL sent, a read and an update of the same row hash the key once, the first statements of a transaction are looked up in a small list instead of a map, `Scan` reuses its buffer, and lists of rows are read by a small parser that falls back to `encoding/json` for anything it does not expect. The keys are the same as before (`TestKeysAreUnchanged`), and the parser gives what `encoding/json` gives (`TestRowListMatchesJSON`). Against the database this is lost in the time of the round trips: the benchmark above stays within its run to run noise.
+
 ## 7. SQL rewriting is checked on a real server
 
 `TestRewrittenSQLRunsOnPostgres` sends every rewritten statement (selects with aliases, joins, `USING`, `FOR UPDATE`, `ORDER BY`, composite keys, updates with `FROM`, deletes, inserts, upserts, `ON CONFLICT DO NOTHING`) to PostgreSQL 18 and checks that it runs.
@@ -170,4 +181,11 @@ The closed-issue count of a label is a count over a join (`issue_label JOIN issu
 
 `TestDetectsStaleJoinCountOnClose` and `TestDetectsStaleJoinCountOnLabel` replay both ways this count goes wrong (issues closed at once, and the label put on issues at once) on a real server; `TestLockedJoinRecountStaysQuiet` checks that locking the label row first fixes the count and gives no alert.
 
-**What the trial showed is missing.** Listmonk writes most of its SQL as `WITH` queries, which are not tracked, so IsoWatch saw only 42% of its statements. That is listed in [Limitations](limitations.md).
+**What the trial showed was missing.** Listmonk writes most of its SQL as `WITH` queries, which were not tracked, so IsoWatch saw only 42% of its statements. IsoWatch now follows `INSERT`, `UPDATE` and `DELETE` inside `WITH`, and `SELECT ... GROUP BY` (see [Limitations](limitations.md#with-queries)). We ran one script against Listmonk 6.2 through the old proxy and then the new one, with a new Listmonk container each time: a new list, 40 subscribers added to it (20 at a time), the admin pages that list and count lists, subscribers, campaigns and templates, the dashboard, an export, a campaign created and edited, and 5 subscribers unsubscribed, blocklisted and deleted.
+
+| Proxy | Statements tracked | Untracked: `WITH` | Untracked: other |
+|---|---|---|---|
+| Before | 34% (119 of 354) | 214 | 21 |
+| After | 79% (271 of 342) | 53 | 18 |
+
+Both runs: 0 anomalies, 0 proxy errors, 0 desyncs, and every request returned the same status in both (all 200, except `maintenance/stats`, a page this version does not have, which gave 404 both times). The database ended with what the requests asked for: 39 subscribers on the new list, 4 of them unsubscribed, and Listmonk's API listed the same 39. The 53 `WITH` statements left read inside the `WITH` query (for example the one that loads each subscriber's lists), which IsoWatch leaves alone on purpose: see [Limitations](limitations.md#with-queries).
