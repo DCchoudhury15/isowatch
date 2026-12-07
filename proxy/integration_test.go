@@ -676,6 +676,102 @@ func TestStaleCountThroughProxy(t *testing.T) {
 // A lost update whose write is inside WITH, and a GROUP BY read, through
 // the proxy in every pgx mode: the app gets its own columns only, and the
 // rows written and read reach the checker.
+// Two bookings checked with NOT EXISTS at the same time, through the proxy
+// in every query exec mode: both insert, and each check missed the other's
+// row. The app sees only the command tag.
+func TestDoubleBookingThroughProxy(t *testing.T) {
+	booking := tableName("px_booking")
+	h := newHarness(t, map[string]string{booking: "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL"})
+	q := fmt.Sprintf("INSERT INTO %s (id, room, day) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM %s WHERE room = $2 AND day = $3)", booking, booking)
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			h.reset()
+			h.exec("DELETE FROM " + booking)
+			pool := h.pool(mode)
+			ctx := context.Background()
+			c1, _ := pool.Acquire(ctx)
+			defer c1.Release()
+			c2, _ := pool.Acquire(ctx)
+			defer c2.Release()
+			t1, err := c1.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t2, err := c2.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, tx := range []pgx.Tx{t1, t2} {
+				tag, err := tx.Exec(ctx, q, i+1, 5, 7)
+				if err != nil || tag.String() != "INSERT 0 1" {
+					t.Fatalf("tag %q: %v", tag, err)
+				}
+			}
+			for _, tx := range []pgx.Tx{t1, t2} {
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, anomalies := h.reported()
+			if len(anomalies) != 1 || anomalies[0].Kind != checker.WriteSkew || !anomalies[0].Phantom {
+				t.Fatalf("want one write skew through a condition, got %+v", anomalies)
+			}
+		})
+	}
+}
+
+// MERGE through the proxy: the app gets the command tag and no rows (the
+// hidden RETURNING rows are dropped), and the lost update is found.
+func TestMergeThroughProxy(t *testing.T) {
+	acct := tableName("px_acct")
+	h := newHarness(t, map[string]string{acct: "id int PRIMARY KEY, balance int NOT NULL"})
+	read := fmt.Sprintf("SELECT balance FROM %s WHERE id = $1", acct)
+	merge := fmt.Sprintf("MERGE INTO %s a USING (VALUES ($2::int, $1::int)) s (id, b) ON a.id = s.id "+
+		"WHEN MATCHED THEN UPDATE SET balance = s.b WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.b)", acct)
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			h.reset()
+			h.exec(fmt.Sprintf("DELETE FROM %s; INSERT INTO %s VALUES (1, 100)", acct, acct))
+			pool := h.pool(mode)
+			ctx := context.Background()
+			c1, _ := pool.Acquire(ctx)
+			defer c1.Release()
+			c2, _ := pool.Acquire(ctx)
+			defer c2.Release()
+			t1, err := c1.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t2, err := c2.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bal [2]int
+			for i, tx := range []pgx.Tx{t1, t2} {
+				if err := tx.QueryRow(ctx, read, 1).Scan(&bal[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, tx := range []pgx.Tx{t1, t2} {
+				tag, err := tx.Exec(ctx, merge, bal[i]+10*(i+1), 1)
+				if err != nil || tag.String() != "MERGE 1" {
+					t.Fatalf("tag %q: %v", tag, err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			txns, anomalies := h.reported()
+			if len(txns) != 2 || len(txns[0].Writes) != 1 || len(txns[0].Reads) != 1 {
+				t.Fatalf("each transaction should have one read and one write: %+v", txns)
+			}
+			if len(anomalies) != 1 || anomalies[0].Kind != checker.LostUpdate {
+				t.Fatalf("want one lost update, got %+v", anomalies)
+			}
+		})
+	}
+}
+
 func TestWithAndGroupByThroughProxy(t *testing.T) {
 	acct := tableName("px_acct")
 	h := newHarness(t, map[string]string{acct: "id int PRIMARY KEY, owner text NOT NULL, balance int NOT NULL"})

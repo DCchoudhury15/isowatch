@@ -1127,6 +1127,54 @@ func TestLockedJoinRecountStaysQuiet(t *testing.T) {
 // A lost update whose write is inside WITH: both read the balance, then
 // write it through WITH u AS (UPDATE ...). The main query is a SELECT
 // (as Listmonk writes them) or an INSERT into a ledger.
+// A statement that returns several rows repeats its lists of rows in each
+// of them. They are recorded once, not once per row.
+func TestListsRecordedOncePerStatement(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	acct := table(t, pool, "id int PRIMARY KEY, n int NOT NULL")
+	item := table(t, pool, "id int PRIMARY KEY, g int NOT NULL")
+	ledger := table(t, pool, "id serial PRIMARY KEY, acct_id int")
+	for _, s := range []string{
+		fmt.Sprintf("INSERT INTO %s VALUES (1, 0), (2, 0)", acct),
+		fmt.Sprintf("INSERT INTO %s VALUES (1, 1), (2, 1), (3, 1)", item),
+	} {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu sync.Mutex
+	var got []*history.Txn
+	m, err := New(ctx, pool, Config{Tables: []string{acct, item, ledger}, KeyMode: RawKeys,
+		Sink: SinkFunc(func(_ context.Context, x *history.Txn) { mu.Lock(); got = append(got, x); mu.Unlock() })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sql           string
+		reads, writes int
+	}{
+		// Two rows updated; the count's list of 3 item rows comes in both.
+		{fmt.Sprintf("UPDATE %s SET n = (SELECT count(*) FROM %s WHERE g = 1) WHERE id IN (1, 2)", acct, item), 3, 2},
+		// Two ledger rows inserted; the list of the 2 acct rows written
+		// inside WITH comes in both.
+		{fmt.Sprintf("WITH u AS (UPDATE %s SET n = n + 1 WHERE id IN (1, 2) RETURNING id) INSERT INTO %s (acct_id) SELECT id FROM u", acct, ledger), 0, 4},
+	} {
+		mu.Lock()
+		got = nil
+		mu.Unlock()
+		if err := m.Do(ctx, pool, pgx.TxOptions{}, func(tx *Tx) error { _, err := tx.Exec(ctx, c.sql); return err }); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if len(got) != 1 || len(got[0].Reads) != c.reads || len(got[0].Writes) != c.writes {
+			mu.Unlock()
+			t.Fatalf("%s:\n got %+v, want %d reads and %d writes", c.sql, got, c.reads, c.writes)
+		}
+		mu.Unlock()
+	}
+}
+
 func TestLostUpdateThroughWith(t *testing.T) {
 	for _, main := range []string{"select", "insert"} {
 		t.Run(main, func(t *testing.T) {
@@ -1184,6 +1232,65 @@ func TestLostUpdateThroughWith(t *testing.T) {
 	}
 }
 
+// MERGE is tracked like UPDATE. Two deposits read the balance and write it
+// back through MERGE; the second one loses the first, and IsoWatch sees it.
+// A MERGE row left alone (DO NOTHING) is not a write.
+func TestLostUpdateThroughMerge(t *testing.T) {
+	pool := testPool(t)
+	acct := table(t, pool, "id int PRIMARY KEY, balance int NOT NULL")
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 100)", acct)); err != nil {
+		t.Fatal(err)
+	}
+	m, col := monitor(t, pool, acct)
+	read := fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", acct)
+	merge := fmt.Sprintf("MERGE INTO %s a USING (VALUES (1, $1::int)) s (id, b) ON a.id = s.id "+
+		"WHEN MATCHED THEN UPDATE SET balance = s.b WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.b)", acct)
+	a, _ := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("deposit"))
+	b, _ := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("deposit"))
+	var ba, bb int
+	if err := a.QueryRow(ctx, read).Scan(&ba); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.QueryRow(ctx, read).Scan(&bb); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := a.Exec(ctx, merge, ba+10)
+	if err != nil || tag.String() != "MERGE 1" {
+		t.Fatalf("tag %q, %v", tag, err)
+	}
+	if err := a.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Exec(ctx, merge, bb+20); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.LostUpdate {
+		t.Fatalf("want 1 lost update, got %+v", got)
+	}
+
+	// DO NOTHING changes no row: no write, and no rows for the app.
+	c, _ := m.Begin(ctx, pool, pgx.TxOptions{})
+	rows, err := c.Query(ctx, fmt.Sprintf("MERGE INTO %s a USING (VALUES (1)) s (id) ON a.id = s.id WHEN MATCHED THEN DO NOTHING", acct))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		t.Fatal("MERGE without RETURNING returned a row")
+	}
+	rows.Close()
+	if err := c.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.Stats(); s.Untracked != 0 {
+		t.Fatalf("every statement should be tracked, stats %+v", s)
+	}
+}
+
 // Write skew through GROUP BY: both doctors on call are counted per shift,
 // and each one goes off call because the count was 2.
 func TestWriteSkewThroughGroupBy(t *testing.T) {
@@ -1237,5 +1344,113 @@ func TestWriteSkewThroughGroupBy(t *testing.T) {
 	}
 	if s := m.Stats(); s.Untracked != 0 {
 		t.Fatalf("every statement should be tracked, stats %+v", s)
+	}
+}
+
+// book runs two bookings of room 5 on day 7, each checked with NOT EXISTS.
+// With overlap, both start before either commits; without, b starts after
+// a committed.
+func book(t *testing.T, m *Monitor, pool *pgxpool.Pool, booking string, overlap bool) (rows int) {
+	t.Helper()
+	ctx := context.Background()
+	q := fmt.Sprintf("INSERT INTO %s (id, room, day) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM %s WHERE room = $2 AND day = $3)", booking, booking)
+	run := func(tx *Tx, id int) {
+		if _, err := tx.Exec(ctx, q, id, 5, 7); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("book"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(a, 1)
+	if !overlap {
+		if err := a.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("book"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(b, 2)
+	if overlap {
+		if err := a.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %s", booking)).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// Two bookings checked with NOT EXISTS at the same time both find nothing
+// and both insert. Each check missed the other's row: a write skew through
+// a read by condition. One after the other, the second finds the first and
+// inserts nothing, and nothing is reported.
+func TestDoubleBookingThroughNotExists(t *testing.T) {
+	pool := testPool(t)
+	booking := table(t, pool, "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL")
+	m, col := monitor(t, pool, booking)
+	if n := book(t, m, pool, booking, false); n != 1 {
+		t.Fatalf("one after the other: %d bookings, want 1", n)
+	}
+	if got := col.all(); len(got) != 0 {
+		t.Fatalf("one after the other: %+v", got)
+	}
+	if _, err := pool.Exec(context.Background(), "DELETE FROM "+booking); err != nil {
+		t.Fatal(err)
+	}
+	if n := book(t, m, pool, booking, true); n != 2 {
+		t.Fatalf("the race did not happen: %d bookings", n)
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.WriteSkew || !got[0].Phantom || got[0].Unexpected {
+		t.Fatalf("want one write skew through a condition, got %+v", got)
+	}
+	t.Log(got[0].Summary)
+}
+
+// The row an insert guarded by NOT EXISTS writes is listed as the check's
+// own row, not as a read, also when it is the first write of the
+// transaction (the one that gives its xid).
+func TestNotExistsRecordsTheNewRowAsOwn(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	booking := table(t, pool, "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL")
+	var mu sync.Mutex
+	var got []*history.Txn
+	m, err := New(ctx, pool, Config{Tables: []string{booking},
+		Sink: SinkFunc(func(_ context.Context, x *history.Txn) { mu.Lock(); got = append(got, x); mu.Unlock() })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := m.Begin(ctx, pool, pgx.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := fmt.Sprintf("INSERT INTO %s (id, room, day) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM %s WHERE room = $2 AND day = $3)", booking, booking)
+	if _, err := tx.Exec(ctx, q, 1, 5, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("%d transactions", len(got))
+	}
+	x := got[0]
+	if len(x.Reads) != 0 || len(x.Writes) != 1 || len(x.Preds) != 1 {
+		t.Fatalf("reads %d, writes %d, conditions %d; want 0, 1, 1", len(x.Reads), len(x.Writes), len(x.Preds))
+	}
+	own := x.Preds[0].Own
+	if len(own) != 1 || own[0].Xmin != x.Writes[0].NewXmin || own[0].Key != x.Writes[0].NewKey {
+		t.Fatalf("own rows %+v, want the written row %+v", own, x.Writes[0])
 	}
 }

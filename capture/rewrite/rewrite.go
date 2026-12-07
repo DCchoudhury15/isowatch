@@ -237,13 +237,20 @@ func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog, o Options
 		wc := withCatalog(i.WithClause, cat)
 		p = planWrite(i.Relation, &i.ReturningList, nil, wc)
 		if p.Kind == Write {
+			addNotExists(p, i, wc)
 			writesInWith(p, i.WithClause, tree, wc, &i.ReturningList)
 		}
 	case stmt.GetMergeStmt() != nil:
-		if _, ok := lookup(stmt.GetMergeStmt().Relation, cat); ok {
-			return &Plan{Kind: Untracked, SQL: sql, Reason: "MERGE is not supported yet"}
+		// MERGE takes RETURNING old and new like the other writes
+		// (PostgreSQL 18). A row the MERGE leaves alone (DO NOTHING) returns
+		// nothing, and is not a write. The rows it reads from its source are
+		// not tracked, as with UPDATE ... FROM.
+		mg := stmt.GetMergeStmt()
+		wc := withCatalog(mg.WithClause, cat)
+		p = planWrite(mg.Relation, &mg.ReturningList, []*pg_query.Node{mg.SourceRelation}, wc)
+		if p.Kind == Write {
+			writesInWith(p, mg.WithClause, tree, wc, &mg.ReturningList)
 		}
-		return &Plan{Kind: Untracked, SQL: sql, Reason: "no watched table"}
 	default:
 		return &Plan{Kind: Untracked, SQL: sql, Reason: "statement type not tracked"}
 	}
@@ -439,6 +446,32 @@ func aliasIsOldOrNew(rv *pg_query.RangeVar) bool {
 	return a == "old" || a == "new"
 }
 
+// fromAliasIsOldOrNew reports whether an item of a FROM, USING or MERGE
+// source, or a join inside it, is named old or new.
+func fromAliasIsOldOrNew(n *pg_query.Node) bool {
+	isOldNew := func(a *pg_query.Alias) bool {
+		if a == nil {
+			return false
+		}
+		s := strings.ToLower(a.Aliasname)
+		return s == "old" || s == "new"
+	}
+	switch {
+	case n == nil:
+		return false
+	case n.GetRangeVar() != nil:
+		return aliasIsOldOrNew(n.GetRangeVar())
+	case n.GetRangeSubselect() != nil:
+		return isOldNew(n.GetRangeSubselect().Alias)
+	case n.GetRangeFunction() != nil:
+		return isOldNew(n.GetRangeFunction().Alias)
+	case n.GetJoinExpr() != nil:
+		j := n.GetJoinExpr()
+		return isOldNew(j.Alias) || fromAliasIsOldOrNew(j.Larg) || fromAliasIsOldOrNew(j.Rarg)
+	}
+	return false
+}
+
 func planWrite(rel *pg_query.RangeVar, returning *[]*pg_query.Node, from []*pg_query.Node, cat Catalog) *Plan {
 	tbl, ok := lookup(rel, cat)
 	if !ok {
@@ -450,7 +483,7 @@ func planWrite(rel *pg_query.RangeVar, returning *[]*pg_query.Node, from []*pg_q
 		return &Plan{Kind: Untracked, Reason: "table alias named old or new"}
 	}
 	for _, f := range from {
-		if aliasIsOldOrNew(f.GetRangeVar()) {
+		if fromAliasIsOldOrNew(f) {
 			return &Plan{Kind: Untracked, Reason: "table alias named old or new"}
 		}
 	}

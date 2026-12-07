@@ -21,7 +21,7 @@ func TestWatchedFlag(t *testing.T) {
 		{"SELECT * FROM users WHERE id IN (SELECT id FROM accounts)", true, "watched table only in a subquery or an aliased join"},
 		{"INSERT INTO users SELECT id FROM accounts", true, "watched table only read by a write to another table"},
 		{"UPDATE users u SET n = 1 FROM accounts a WHERE a.id = u.id", true, "watched table only read by a write to another table"},
-		{"MERGE INTO accounts a USING users u ON a.id = u.id WHEN MATCHED THEN DELETE", true, "MERGE is not supported yet"},
+		{"MERGE INTO accounts a USING users u ON a.id = u.id WHEN MATCHED THEN DELETE", true, ""},
 		{"COPY accounts TO STDOUT", true, "COPY"},
 		{"COPY accounts (id, balance) FROM STDIN", true, "COPY"},
 		{"TRUNCATE accounts", true, "TRUNCATE"},

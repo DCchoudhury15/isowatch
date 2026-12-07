@@ -54,6 +54,9 @@ func TestRewrittenSQLRunsOnPostgres(t *testing.T) {
 		"INSERT INTO accounts (id, balance) VALUES (77, 2)",
 		"INSERT INTO accounts (id, balance) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET balance = excluded.balance",
 		"INSERT INTO accounts (id, balance) VALUES (1, 2) ON CONFLICT DO NOTHING",
+		"MERGE INTO accounts a USING (VALUES (1, 5), (78, 7)) s (id, n) ON a.id = s.id WHEN MATCHED THEN UPDATE SET balance = a.balance + s.n WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n)",
+		"MERGE INTO accounts a USING (VALUES (78)) s (id) ON a.id = s.id WHEN MATCHED THEN DELETE RETURNING merge_action(), a.id",
+		"MERGE INTO accounts a USING (VALUES (1)) s (id) ON a.id = s.id WHEN MATCHED THEN DO NOTHING",
 		"DELETE FROM seats WHERE show_id = 1",
 		"SELECT count(*) FROM accounts a LEFT JOIN users u ON u.id = a.id",
 		"SELECT balance, count(*) FROM accounts GROUP BY balance ORDER BY 2 DESC",
@@ -386,5 +389,60 @@ func TestListsOnPostgres(t *testing.T) {
 	var bal int
 	if err := conn.QueryRow(ctx, "SELECT balance FROM "+acc+" WHERE id = 10").Scan(&bal); err != nil || bal != 1 {
 		t.Fatalf("balance %d, %v", bal, err)
+	}
+}
+
+// An insert guarded by NOT EXISTS lists its new row when the row matches
+// the condition, and nothing when it does not. An insert the condition
+// stops returns no row.
+func TestNotExistsOnPostgres(t *testing.T) {
+	dsn := os.Getenv("ISOWATCH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ISOWATCH_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `CREATE TABLE iw_booking (id int PRIMARY KEY, room int, day int)`); err != nil {
+		t.Fatal(err)
+	}
+	c := fakeCatalog{"public.iw_booking": {Schema: "public", Name: "iw_booking", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "room", "day"}}}
+	p := Make(`INSERT INTO iw_booking (id, room, day) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM iw_booking WHERE room = $2 AND day = $4)`, c)
+	if len(p.Preds) != 1 || p.Snap == 0 {
+		t.Fatalf("plan: %+v", p)
+	}
+	run := func(args ...any) (newXmin, list string, ok bool) {
+		t.Helper()
+		rows, err := tx.Query(ctx, p.SQL, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			return "", "", false
+		}
+		vals, err := rows.Values()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vals[2].(string), vals[p.Preds[0].Col].(string), true
+	}
+	x, list, ok := run(1, 5, 7, 7)
+	if !ok || list != `[["`+x+`", "1"]]` {
+		t.Fatalf("matching insert: ok %v, list %s, new xmin %s", ok, list, x)
+	}
+	if _, _, ok := run(2, 5, 7, 7); ok {
+		t.Fatal("the second booking of room 5 on day 7 was inserted")
+	}
+	if _, list, ok := run(3, 5, 8, 9); !ok || list != "[]" {
+		t.Fatalf("a row that does not match the condition: ok %v, list %s", ok, list)
 	}
 }

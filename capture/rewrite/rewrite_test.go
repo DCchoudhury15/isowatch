@@ -98,7 +98,14 @@ func TestPlans(t *testing.T) {
 		{"upsert", "INSERT INTO accounts (id, balance) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET balance = excluded.balance", Write, "", 4},
 		{"update alias old", "UPDATE accounts old SET balance = 1", Untracked, "", 0},
 		{"update not watched", "UPDATE users SET name = 'x'", Untracked, "", 0},
-		{"merge", "MERGE INTO accounts a USING users u ON a.id = u.id WHEN MATCHED THEN UPDATE SET balance = 0", Untracked, "", 0},
+		{"merge", "MERGE INTO accounts a USING users u ON a.id = u.id WHEN MATCHED THEN UPDATE SET balance = 0", Write,
+			"MERGE INTO accounts a USING users u ON a.id = u.id WHEN MATCHED THEN UPDATE SET balance = 0 RETURNING old.xmin::text, old.id::text, new.xmin::text, new.id::text", 4},
+		{"merge keeps user returning", "MERGE INTO accounts a USING (VALUES (1, 5)) s (id, n) ON a.id = s.id WHEN MATCHED THEN UPDATE SET balance = a.balance + s.n WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n) RETURNING merge_action(), a.balance", Write,
+			"MERGE INTO accounts a USING (VALUES (1, 5)) s(id, n) ON a.id = s.id WHEN MATCHED THEN UPDATE SET balance = a.balance + s.n WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n) RETURNING merge_action() , a.balance, old.xmin::text, old.id::text, new.xmin::text, new.id::text", 4},
+		{"merge source named old", "MERGE INTO accounts a USING (SELECT 1 AS id) old ON a.id = old.id WHEN MATCHED THEN DELETE", Untracked, "", 0},
+		{"merge target named new", "MERGE INTO accounts new USING users u ON new.id = u.id WHEN MATCHED THEN DELETE", Untracked, "", 0},
+		{"merge not watched", "MERGE INTO users u USING accounts a ON a.id = u.id WHEN MATCHED THEN DELETE", Untracked, "", 0},
+		{"update from a join named old", "UPDATE accounts SET balance = 0 FROM (users u JOIN users v ON u.id = v.id) old WHERE accounts.id = old.id", Untracked, "", 0},
 
 		{"savepoint", "SAVEPOINT sp1", Savepoint, "", 0},
 		{"release", "RELEASE SAVEPOINT sp1", Release, "", 0},
@@ -225,6 +232,30 @@ func TestConditions(t *testing.T) {
 		{"in a delete condition",
 			`DELETE FROM issue WHERE id = $1 AND (SELECT count(*) FROM comment WHERE issue_id = $1) = 0`,
 			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
+		{"insert guarded by not exists",
+			`INSERT INTO comment (issue_id, type) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = $1 AND type = $2)`,
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1 AND type = $2"}, [][]int{{1, 2}}, 6},
+		{"not exists with an alias and LIMIT 1, among other conditions",
+			`INSERT INTO comment (issue_id) SELECT $1 WHERE $2 > 0 AND NOT EXISTS (SELECT id FROM comment c WHERE c.issue_id = $1 LIMIT 1)`,
+			[]string{"SELECT 1 FROM public.comment WHERE issue_id = $1"}, [][]int{{1}}, 6},
+		{"not exists on another table",
+			`INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM issue WHERE id = $1 AND is_closed)`,
+			[]string{"SELECT 1 FROM public.issue WHERE id = $1 AND is_closed"}, [][]int{{1}}, 6},
+		{"not exists without a condition",
+			`INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment)`,
+			[]string{"SELECT 1 FROM public.comment"}, [][]int{nil}, 6},
+		{"not exists under OR", `INSERT INTO comment (issue_id) SELECT $1 WHERE $2 OR NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = $1)`, nil, nil, 4},
+		{"exists", `INSERT INTO comment (issue_id) SELECT $1 WHERE EXISTS (SELECT 1 FROM comment WHERE issue_id = $1)`, nil, nil, 4},
+		{"not exists correlated", `INSERT INTO comment (issue_id) SELECT i.id FROM issue i WHERE NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = i.id)`, nil, nil, 4},
+		{"not exists LIMIT 0", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = $1 LIMIT 0)`, nil, nil, 4},
+		{"not exists OFFSET", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = $1 OFFSET 1)`, nil, nil, 4},
+		{"not exists now", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment WHERE created > now())`, nil, nil, 4},
+		{"not exists row security", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM notes WHERE owner = $1)`, nil, nil, 4},
+		{"not exists two tables", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment, issue WHERE comment.issue_id = issue.id)`, nil, nil, 4},
+		{"not exists two tables, condition on one", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment, issue WHERE comment.issue_id = $1)`, nil, nil, 4},
+		{"not exists correlated by a bare outer column", `INSERT INTO comment (issue_id) SELECT num_comments FROM issue WHERE NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = num_comments)`, nil, nil, 4},
+		{"not exists locking", `INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment WHERE issue_id = $1 FOR UPDATE)`, nil, nil, 4},
+		{"insert values", `INSERT INTO comment (issue_id) VALUES ($1)`, nil, nil, 4},
 		{"correlated by name", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE comment.issue_id = issue.id) WHERE id = $1`, nil, nil, 4},
 		{"correlated by a bare outer column", `UPDATE issue SET num_comments = (SELECT count(*) FROM comment WHERE issue_id = num_comments) WHERE id = $1`, nil, nil, 4},
 		{"columns not known", `UPDATE issue SET num_comments = (SELECT count(*) FROM nocols WHERE id > 1) WHERE id = $1`, nil, nil, 4},
@@ -320,6 +351,23 @@ func TestConditionSQL(t *testing.T) {
 		"(SELECT COALESCE(json_agg(json_build_array(comment.xmin::text, comment.id::text)), '[]'::pg_catalog.json) FROM comment WHERE issue_id = $1)::text, pg_current_snapshot()::text"
 	if got := hiddenAlias.ReplaceAllString(p.SQL, ""); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// An insert guarded by NOT EXISTS lists the new row when it matches the
+// condition, evaluated on new.* in RETURNING.
+func TestNotExistsSQL(t *testing.T) {
+	p := Make(`INSERT INTO comment (issue_id, type) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM comment c WHERE c.issue_id = $1 AND type = $2)`, condCat)
+	want := "INSERT INTO comment (issue_id, type) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM comment c WHERE c.issue_id = $1 AND type = $2) " +
+		"RETURNING old.xmin::text, old.id::text, new.xmin::text, new.id::text, " +
+		"CASE WHEN new.issue_id = $1 AND new.type = $2 THEN json_build_array(json_build_array(new.xmin::text, new.id::text))::text ELSE '[]' END, pg_current_snapshot()::text"
+	if got := hiddenAlias.ReplaceAllString(p.SQL, ""); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	// Without a condition, every row matches.
+	p = Make(`INSERT INTO comment (issue_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM comment)`, condCat)
+	if !strings.Contains(p.SQL, "CASE WHEN true THEN json_build_array(json_build_array(new.xmin::text, new.id::text))::text ELSE '[]' END") {
+		t.Fatalf("no own row without a condition: %s", p.SQL)
 	}
 }
 

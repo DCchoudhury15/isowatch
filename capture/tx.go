@@ -362,11 +362,15 @@ func (t *Tx) Rollback(ctx context.Context) error {
 // ids name the statement's conditions (see predIDs).
 func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []string) {
 	// Lists of rows come once per statement: in every row of a RETURNING,
-	// or only in the first row of a SELECT that can return many.
-	if (len(p.Preds) > 0 || len(p.WriteLists) > 0) && t.predStmt != stmt+1 && hasLists(p, hidden) {
+	// or only in the first row of a SELECT that can return many. The
+	// statement's writes are recorded before its reads by condition, so a
+	// row it wrote (the first write of the transaction gives its xid) is
+	// known to be its own when a list shows it.
+	lists := (len(p.Preds) > 0 || len(p.WriteLists) > 0) && t.predStmt != stmt+1 && hasLists(p, hidden)
+	if lists {
 		t.predStmt = stmt + 1
 		t.recordWriteLists(p, stmt, q, hidden)
-		t.recordPreds(p, stmt, q, hidden, ids)
+		defer t.recordPreds(p, stmt, q, hidden, ids)
 	}
 	if p.Kind == rewrite.AggRead {
 		return
