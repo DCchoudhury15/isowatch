@@ -23,10 +23,11 @@ const (
 	metricDropped      = "isowatch_notifications_dropped"
 )
 
-// maxSeries limits how many label combinations isowatch_anomalies can
-// have. Table and transaction names come from app code, so the real number
-// is small. If a bug in an app puts ids into transaction names, the extra
-// combinations are counted under "other" instead of growing without limit.
+// maxSeries limits how many label combinations isowatch_anomalies and
+// isowatch_lost_writes can have, together. Table and transaction names come
+// from app code, so the real number is small. If a bug in an app puts ids
+// into transaction names, the extra combinations are counted under "other"
+// instead of growing without limit.
 const maxSeries = 500
 
 const otherLabel = "other"
@@ -120,6 +121,16 @@ func labelsFor(g sig) (table, names string) {
 }
 
 func (t *telemetry) lost(ctx context.Context, table string, n int64) {
+	key := "lost\x00" + table
+	t.mu.Lock()
+	if !t.series[key] {
+		if len(t.series) >= maxSeries {
+			table = otherLabel
+		} else {
+			t.series[key] = true
+		}
+	}
+	t.mu.Unlock()
 	t.lostWrites.Add(ctx, n, metric.WithAttributes(attribute.String("table", table)))
 }
 

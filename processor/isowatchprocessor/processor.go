@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,7 +34,7 @@ type isowatch struct {
 
 	// Lost writes are measured on the evict timer. See measureLostWrites.
 	lostDirty atomic.Bool
-	lostBase  int
+	lostBase  map[string]int // lost writes per table at the last measurement
 	lastSup   int64
 
 	stop chan struct{}
@@ -109,10 +110,10 @@ func (p *isowatch) Start(context.Context, component.Host) error {
 // transactions.
 func (p *isowatch) tick(now time.Time) {
 	p.measureLostWrites(context.Background())
-	if p.checker.Evict(now) > 0 && p.lostBase > 0 {
+	if p.checker.Evict(now) > 0 && len(p.lostBase) > 0 {
 		// Some lost writes may have left the window with the transactions
 		// that were just forgotten. Start counting from what is left.
-		p.lostBase = p.checker.LostWrites()
+		p.lostBase = p.checker.LostWritesByTable()
 	}
 }
 
@@ -121,37 +122,36 @@ func (p *isowatch) tick(now time.Time) {
 //
 // The checker counts lost writes over all transactions in its window, and
 // that count is expensive, so it is only taken after an anomaly was found.
-// The increase since the last measurement is the number of new lost writes.
-// It is labelled with the table when all issues seen since the last
-// measurement are on one table ("several" otherwise), and added to the
-// issue when there was only one. If an ignored anomaly happened in the same
-// interval, the increase may belong to an ignored table, so it is not
-// counted. This can make the number a little low, never high.
+// The increase of each table's count since the last measurement is the
+// number of new lost writes on that table. It is labelled with the table,
+// and added to an issue when that issue is the only one seen on the table
+// since the last measurement. If an ignored anomaly happened in the same
+// interval, the increase may belong to it, so it is not counted. This can
+// make the number a little low, never high.
 func (p *isowatch) measureLostWrites(ctx context.Context) {
 	sup := p.checker.Stats().Suppressed
 	dirty := p.lostDirty.Swap(false)
 	if !dirty && sup == p.lastSup {
 		return
 	}
-	lost := p.checker.LostWrites()
+	lost := p.checker.LostWritesByTable()
 	active := p.issues.takeActive()
-	if dirty && sup == p.lastSup && lost > p.lostBase && len(active) > 0 {
-		n := int64(lost - p.lostBase)
-		tables := map[string]bool{}
-		for _, is := range active {
-			for _, t := range is.Tables {
-				tables[t] = true
+	if dirty && sup == p.lastSup && len(active) > 0 {
+		for table, n := range lost {
+			inc := int64(n - p.lostBase[table])
+			if inc <= 0 {
+				continue
 			}
-		}
-		label := "several"
-		if len(tables) == 1 {
-			for t := range tables {
-				label = t
+			p.tel.lost(ctx, table, inc)
+			owner, on := "", 0
+			for _, is := range active {
+				if slices.Contains(is.Tables, table) {
+					owner, on = is.ID, on+1
+				}
 			}
-		}
-		p.tel.lost(ctx, label, n)
-		if len(active) == 1 {
-			p.issues.addLostWrites(active[0].ID, n)
+			if on == 1 {
+				p.issues.addLostWrites(owner, inc)
+			}
 		}
 	}
 	p.lostBase = lost

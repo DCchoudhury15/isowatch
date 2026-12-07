@@ -21,8 +21,9 @@ package checker
 type lostIndex struct {
 	on bool
 
-	dirty []uint32 // rows with rowRec.dirty set (an entry may be stale)
-	total int      // sum of rowRec.lost
+	dirty   []uint32       // rows with rowRec.dirty set (an entry may be stale)
+	total   int            // sum of rowRec.lost
+	byTable map[uint32]int // the same sum per table id; no zero entries
 
 	// Scratch space for recount, kept between calls.
 	epoch    uint32
@@ -91,7 +92,7 @@ func (l *lostIndex) remove(c *Checker, ti int32) {
 			rec := c.rowAt(r)
 			rec.writes.del(ref)
 			if rec.writes.len() == 0 {
-				l.total -= int(rec.lost)
+				l.addLost(rec.key.table, -int(rec.lost))
 				rec.lost, rec.dirty = 0, false
 				rec.links.reset()
 				continue
@@ -173,6 +174,41 @@ func (l *lostIndex) groupOf(c *Checker, row uint32) []uint32 {
 func (c *Checker) LostWrites() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.countLost()
+	return c.lost.total
+}
+
+// LostWritesByTable is LostWrites split by table: schema.table to the
+// number of lost writes on its rows. Tables with none are left out.
+func (c *Checker) LostWritesByTable() map[string]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.countLost()
+	out := make(map[string]int, len(c.lost.byTable))
+	for t, n := range c.lost.byTable {
+		out[c.names.list[t]] += n
+	}
+	return out
+}
+
+// addLost changes the lost write count of a table by d.
+func (l *lostIndex) addLost(table uint32, d int) {
+	if d == 0 {
+		return
+	}
+	l.total += d
+	if l.byTable == nil {
+		l.byTable = map[uint32]int{}
+	}
+	if n := l.byTable[table] + d; n != 0 {
+		l.byTable[table] = n
+	} else {
+		delete(l.byTable, table)
+	}
+}
+
+// countLost brings the counts up to date. c.mu must be held.
+func (c *Checker) countLost() {
 	l := &c.lost
 	if !l.on {
 		l.on = true
@@ -195,7 +231,6 @@ func (c *Checker) LostWrites() int {
 		}
 		c.recount(rows)
 	}
-	return l.total
 }
 
 // emptyMap returns m emptied, or a new map when m grew big, because
@@ -273,7 +308,7 @@ func (c *Checker) recount(rows []uint32) {
 	}
 	for _, r := range rows {
 		rec := c.rowAt(r)
-		l.total += int(rec.count - rec.lost)
+		l.addLost(rec.key.table, int(rec.count-rec.lost))
 		rec.lost, rec.count = rec.count, 0
 	}
 	l.recounted += int64(len(rows))

@@ -338,6 +338,31 @@ func TestLostWritesCounterSemantics(t *testing.T) {
 	}
 }
 
+// Lost writes are also counted per table, and the per table counts follow
+// eviction like the total.
+func TestLostWritesByTable(t *testing.T) {
+	c := New(Options{})
+	// Table c: two increments lost (as above). Table d: one lost.
+	c.Add(txn("A", []uint32{2615}, []history.Read{rd("c", "1", 2614, 0)}, []history.Write{upd("c", "1", 2614, 2615, 1)}))
+	c.Add(txn("B", []uint32{2616}, []history.Read{rd("c", "1", 2615, 0)}, []history.Write{upd("c", "1", 2615, 2616, 1)}))
+	c.Add(txn("C", []uint32{2617}, []history.Read{rd("c", "1", 2615, 0)}, []history.Write{upd("c", "1", 2616, 2617, 1)}))
+	c.Add(txn("D", []uint32{2618}, []history.Read{rd("c", "1", 2616, 0)}, []history.Write{upd("c", "1", 2617, 2618, 1)}))
+	c.Add(txn("E", []uint32{2619}, []history.Read{rd("c", "1", 2616, 0)}, []history.Write{upd("c", "1", 2618, 2619, 1)}))
+	c.Add(txn("F", []uint32{3001}, []history.Read{rd("d", "7", 3000, 0)}, []history.Write{upd("d", "7", 3000, 3001, 1)}))
+	c.Add(txn("G", []uint32{3002}, []history.Read{rd("d", "7", 3000, 0)}, []history.Write{upd("d", "7", 3001, 3002, 1)}))
+	got := c.LostWritesByTable()
+	if len(got) != 2 || got["c"] != 2 || got["d"] != 1 {
+		t.Fatalf("by table %v, want c: 2, d: 1", got)
+	}
+	if c.LostWrites() != 3 {
+		t.Fatalf("total %d, want 3", c.LostWrites())
+	}
+	c.Evict(time.Now().Add(time.Hour))
+	if got := c.LostWritesByTable(); len(got) != 0 || c.LostWrites() != 0 {
+		t.Fatalf("after eviction: by table %v, total %d; want nothing", got, c.LostWrites())
+	}
+}
+
 func TestStepsAndFix(t *testing.T) {
 	c := New(Options{})
 	t1, t2 := lostUpdatePair()

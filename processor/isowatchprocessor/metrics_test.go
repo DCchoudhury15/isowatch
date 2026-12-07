@@ -160,6 +160,73 @@ func TestLostWritesAreCountedOnce(t *testing.T) {
 	}
 }
 
+// Lost writes on two tables in the same interval are counted under each
+// table. They used to be counted together under the label "several".
+func TestLostWritesAreLabelledByTable(t *testing.T) {
+	tel, set := telemetrySettings(t)
+	cfg := createDefaultConfig()
+	cfg.Report = "every" // a span for every anomaly, so the later ones carry the counts
+	p, sink, _ := startProcessor(t, set, cfg)
+	sendRace(t, p, 0, depositRace)
+	ledger := depositRace
+	ledger.table = "public.ledger"
+	sendRace(t, p, 1, ledger)
+	p.tick(time.Now())
+	m, err := tel.GetMetric(metricLostWrites)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+		v, _ := dp.Attributes.Value("table")
+		got[v.AsString()] += dp.Value
+	}
+	if len(got) != 2 || got["public.acct"] != 1 || got["public.ledger"] != 1 {
+		t.Fatalf("isowatch_lost_writes by table = %v, want public.acct: 1, public.ledger: 1", got)
+	}
+	// Each issue is the only one on its table, so each gets its lost write.
+	sendRace(t, p, 2, depositRace)
+	sendRace(t, p, 3, ledger)
+	spans := spansNamed(sink, history.AnomalySpan)
+	if len(spans) != 4 {
+		t.Fatalf("%d anomaly spans, want 4", len(spans))
+	}
+	for _, s := range spans[2:] {
+		if lw := intAttr(t, s, "isowatch.issue.lost_writes"); lw != 1 {
+			t.Fatalf("issue lost_writes = %d, want 1", lw)
+		}
+	}
+}
+
+// Two issues on one table in the same interval: their lost writes cannot be
+// split between them, so neither issue gets them. The metric counts them.
+func TestLostWritesOfASharedTableGoToNoIssue(t *testing.T) {
+	tel, set := telemetrySettings(t)
+	cfg := createDefaultConfig()
+	cfg.Report = "every"
+	p, sink, _ := startProcessor(t, set, cfg)
+	withdraw := depositRace
+	withdraw.nameA, withdraw.nameB = "withdraw", "withdraw"
+	sendRace(t, p, 0, depositRace)
+	sendRace(t, p, 1, withdraw)
+	p.tick(time.Now())
+	if got := sumOf(t, tel, metricLostWrites, attribute.String("table", "public.acct")); got != 2 {
+		t.Fatalf("isowatch_lost_writes = %d, want 2", got)
+	}
+	sendRace(t, p, 2, depositRace)
+	sendRace(t, p, 3, withdraw)
+	spans := spansNamed(sink, history.AnomalySpan)
+	if len(spans) != 4 {
+		t.Fatalf("%d anomaly spans, want 4", len(spans))
+	}
+	for _, s := range spans[2:] {
+		// The attribute is left out when an issue has no lost writes.
+		if v, ok := s.Attributes().Get("isowatch.issue.lost_writes"); ok && v.Int() != 0 {
+			t.Fatalf("issue lost_writes = %d, want none: two issues shared the table", v.Int())
+		}
+	}
+}
+
 func TestLostWritesOnIgnoredTablesAreNotCounted(t *testing.T) {
 	tel, set := telemetrySettings(t)
 	cfg := createDefaultConfig()
