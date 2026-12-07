@@ -99,6 +99,7 @@ Any collectors that forward to IsoWatch must all send to the same one instance.
 | `webhook.repeat` | `false` | Also post the running count, at most once per `issue_interval`. |
 | `protection.dsn` | none | Write protected names to this database. Off when empty. |
 | `protection.table` | `isowatch_protected` | The table, also as `schema.table`. Lower case only, the same rule the apps use. |
+| `protection.duration` | `0` | How long a name stays protected after the last anomaly it was in, like `24h`. `0`: until someone deletes it from the table. |
 
 Use `${env:NAME}` for secrets, like the webhook URL and the database password.
 
@@ -154,14 +155,17 @@ Posting never slows the pipeline. Messages wait in a queue of 100. If the webhoo
 protection:
   dsn: ${env:ISOWATCH_PROTECTION_DSN}
   table: isowatch_protected
+  duration: 24h   # optional; 0 (the default) keeps names until deleted
 ```
 
 The collector sees the traffic of every replica, so it is the best place to decide what to protect. For each anomaly it writes the names of the transactions involved to the protection table. Apps that read the same table (`Config.ProtectionStore`, see [Running in production](production.md#2-share-protection-across-replicas)) then run those names at SERIALIZABLE and retry them. Both sides use the same `protection` package, so they agree on the table.
 
-- Each name is written once per collector process. If you delete it from the table (because you fixed the code), the same bug happening again does not put it back until the collector restarts.
+- Without `duration`, each name is written once per collector process. If you delete it from the table (because you fixed the code), the same bug happening again does not put it back until the collector restarts.
+- With `duration`, a name is protected until that long after the last anomaly it was in. An anomaly after half the duration writes the name again and moves the end later. When the end passes, the apps run the name at the normal level again (within one `ProtectionPoll`). If the race is still in the code, the next anomaly protects it again; if it was fixed, nothing more happens. So a fix needs no cleanup of the table.
 - A failed write is forgotten, so the next occurrence tries again. A database that is down never slows the pipeline: writes wait in a queue of 256, and dropped ones are counted in `isowatch_notifications_dropped{target="protection"}`.
 - Only anomalies where every transaction has a name are acted on. G0 and G1c (which PostgreSQL should never allow) and anomalies that already ran at a level that forbids them are not, because SERIALIZABLE would not help.
-- The database user needs `INSERT` on the table, and `CREATE` if the table does not exist yet.
+- The database user needs `SELECT` and `INSERT` on the table, `UPDATE` too for `duration`, and `CREATE` on the schema if the table does not exist yet.
+- Apps older than `duration` ignore the end and keep protecting the name. Upgrade the apps before you set it.
 
 The reason column says what happened, for example:
 

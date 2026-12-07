@@ -18,7 +18,11 @@ Build it (needs Go 1.26 and a C compiler, because it uses the PostgreSQL SQL par
 make proxy                     # build/isowatch-proxy
 # or
 go install github.com/DCchoudhury15/isowatch/cmd/isowatch-proxy@latest
+# or the image (linux/amd64 and linux/arm64, from the first release on)
+docker pull ghcr.io/dcchoudhury15/isowatch-proxy:latest
 ```
+
+The image takes the same flags, and every flag can be set with its `ISOWATCH_*` variable instead. Pass the password as `PGPASSWORD` (`docker run -e PGPASSWORD ...`), so it stays out of the command line. It listens on 6432, runs as a non-root user and has no shell. Build it yourself with `docker build -f docker/proxy.Dockerfile -t isowatch-proxy .`.
 
 Start it next to your database:
 
@@ -38,7 +42,7 @@ Then point your app at the proxy, for example `postgres://app@proxy-host:6432/ap
 |---|---|---|
 | `-listen` | `ISOWATCH_LISTEN` | Where apps connect. Default `:6432`. |
 | `-upstream` | `ISOWATCH_UPSTREAM` | Your PostgreSQL server, `host:port`. Required. |
-| `-dsn` | `ISOWATCH_DSN` | A connection string the proxy uses once at start, to read the watched tables and the default isolation level. Required. |
+| `-dsn` | `ISOWATCH_DSN` | A connection string the proxy uses once at start, to read the watched tables and the default isolation level. Tables created later are not watched until the proxy restarts, so let the app's migrations run first. Required. |
 | `-tables` | `ISOWATCH_TABLES` | Tables to watch, comma separated: `accounts,billing.ledger`. |
 | `-watch-all` | `ISOWATCH_WATCH_ALL` | Watch every table with a primary key instead. |
 | `-exclude` | `ISOWATCH_EXCLUDE` | Never watch these: `schema.table`, `table` or `schema.*`. |
@@ -48,7 +52,7 @@ Then point your app at the proxy, for example `postgres://app@proxy-host:6432/ap
 | `-group-by` | `ISOWATCH_GROUP_BY` | For `-sink log`: `transaction` (default) or `trace`. |
 | `-keys` | `ISOWATCH_KEYS` | `hash` (default) stores a hash of primary keys, `raw` the values. |
 | `-source` | `ISOWATCH_SOURCE` | Name of this PostgreSQL cluster. Default: its system identifier. Set it when two clusters are physical copies of each other and send to one collector. |
-| `-http` | `ISOWATCH_HTTP` | Serves `/stats` and `/coverage` (see below). Off when empty. |
+| `-http` | `ISOWATCH_HTTP` | Serves `/stats` and `/coverage` (see below). Off when empty. The proxy does not start when this address is taken. |
 
 With `-sink log`, one proxy checks the transactions of every app that connects to it. If you run several proxies, or also use the Go library somewhere, use `-sink otlp` and one collector, so one checker sees everything.
 

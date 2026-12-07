@@ -106,7 +106,17 @@ The archive has the binary, the license and the commented example config. The bi
 go install github.com/DCchoudhury15/isowatch/cmd/isowatch-proxy@latest
 ```
 
-It needs cgo and a C compiler to build, like the library. See [The IsoWatch proxy](proxy.md) for how to run it.
+It needs cgo and a C compiler to build, like the library. Or use the image, built for linux/amd64 and linux/arm64 from the first release on:
+
+```bash
+export PGPASSWORD=...          # the password of the -dsn user
+docker run --rm -p 6432:6432 -p 9187:9187 -e PGPASSWORD \
+  -e ISOWATCH_DSN='postgres://isowatch@db.internal:5432/app' \
+  ghcr.io/dcchoudhury15/isowatch-proxy:latest \
+  -upstream db.internal:5432 -watch-all -http :9187
+```
+
+See [The IsoWatch proxy](proxy.md) for how to run it.
 
 ## Adding the processor to your own collector
 
@@ -126,6 +136,7 @@ git clone https://github.com/DCchoudhury15/isowatch
 cd isowatch
 make collector     # collector/build/isowatch-collector
 docker build -f docker/collector.Dockerfile -t isowatch-collector .
+docker build -f docker/proxy.Dockerfile -t isowatch-proxy .
 ```
 
 `make help` lists the other tasks, like running the tests and the demo.

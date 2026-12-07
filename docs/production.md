@@ -104,9 +104,10 @@ In the tests, two replicas share one table. After replica A sees a lost update, 
 
 ```sql
 CREATE TABLE IF NOT EXISTS isowatch_protected (
-  name     text PRIMARY KEY,
-  reason   text NOT NULL DEFAULT '',
-  added_at timestamptz NOT NULL DEFAULT now()
+  name       text PRIMARY KEY,
+  reason     text NOT NULL DEFAULT '',
+  added_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz  -- NULL: until deleted
 );
 ```
 
@@ -116,8 +117,28 @@ The table is the whole contract. Anything that can write to it can protect a nam
 
 ```sql
 INSERT INTO isowatch_protected (name, reason) VALUES ('deposit', 'protected by hand');
+INSERT INTO isowatch_protected (name, reason, expires_at)
+  VALUES ('withdraw', 'for one day', now() + interval '1 day');
 DELETE FROM isowatch_protected WHERE name = 'deposit';  -- back to normal
 ```
+
+A name whose `expires_at` has passed is not protected; the database's clock decides, so every replica agrees. A table made by an older version gets the `expires_at` column the first time the store uses it, if the app's user owns the table. If not, the table keeps working as before, without ends.
+
+The user needs `SELECT` and `INSERT` on the table, and `UPDATE` to protect a name with an end. Without `UPDATE`, names without an end still work.
+
+### Protection that ends
+
+By default a protected name stays protected until someone deletes it. With `Config.ProtectFor`, a name that `ProtectFrom` protects runs at SERIALIZABLE for that long after the last anomaly it was in, and then at your normal level again:
+
+```go
+capture.Config{
+    // ...
+    ProtectionStore: store,
+    ProtectFor:      24 * time.Hour,
+}
+```
+
+If the race was fixed in the meantime, nothing more happens and the table needs no cleanup. If not, IsoWatch sees it again and protects the name again. The end is written with the name, so every replica stops at the same time, also those without `ProtectFor`. Names given to `Protect` have no end. The collector has the same setting, `protection.duration`.
 
 Only **named** transactions can be protected. Give each kind of transaction a name with `capture.WithName`.
 

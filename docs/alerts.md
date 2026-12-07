@@ -24,7 +24,7 @@ Real output from the bank demo after 200 concurrent deposits, of which 183 were 
 isowatch_anomalies{kind="lost-update",table="public.accounts",txn_name="deposit"} 199
 isowatch_anomalies{kind="write-skew",table="public.doctors",txn_name="leave"} 1
 isowatch_issues 2
-isowatch_lost_writes{table="several"} 183
+isowatch_lost_writes{table="public.accounts"} 183
 isowatch_transactions 202
 isowatch_window_transactions 202
 ```
@@ -47,7 +47,7 @@ Some notes on the labels:
 
 - `table` and `txn_name` list the tables and transaction names in the anomaly, sorted and joined with `,`. A transaction without a name shows as `unnamed`.
 - To keep the number of series small, `isowatch_anomalies` keeps at most 500 label combinations. More than that (for example if an app puts ids into transaction names) are counted with `table="other"` and `txn_name="other"`.
-- `isowatch_lost_writes` gets the table name only when all the issues seen in that interval were on one table. Otherwise it says `several`, like in the demo above, where a write skew on `doctors` happened at the same time. The total is always right, so alert on `sum(...)`.
+- `isowatch_lost_writes` is counted per table: each lost write is on one row, so it has one table. It shares the 500 combination limit, and past it is counted with `table="other"`.
 
 ## Alerts
 

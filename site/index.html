@@ -767,12 +767,16 @@ $('#g-fix').textContent = FIX[0]; gram();
 /* ---------- results board ---------- */
 const ROWS = [
   ['LOST WRITES COUNTED VS REALLY LOST', 'EXACT MATCH, 5 OF 5 RUNS'],
+  ['THE SAME THROUGH DATABASE/SQL', 'EXACT MATCH, 5 OF 5 RUNS'],
   ['FALSE ALARMS WITH FOR UPDATE', '0'],
   ['FALSE ALARMS AT SERIALIZABLE', '0'],
   ['WRITE SKEW CAUGHT', 'YES'],
+  ['DOUBLE BOOKING THROUGH NOT EXISTS', 'CAUGHT'],
+  ['GITEA, 30 COMMENTS AT ONCE', 'STORED 4, REALLY 30. CAUGHT'],
+  ['GITEA SQL TRACKED, UNCHANGED APP', '97 TO 98%'],
   ['LOST AFTER PROTECTION CAME ON', '0 OF 640'],
   ['EXTRA TIME PER TRANSACTION', '20 TO 55 MICROSECONDS'],
-  ['CHECKER SPEED ON ONE CORE', '300,000 TXN PER SECOND'],
+  ['CHECKER SPEED ON ONE CORE', '500,000 TXN PER SECOND'],
 ];
 const dep = $('#dep');
 ROWS.forEach(r => {
@@ -792,7 +796,10 @@ mon, err := capture.New(ctx, pool, capture.Config{
     Tables: []string{"accounts", "orders"},
     Sink:   capture.NewOTelSink(nil),
 })
-db := mon.Wrap(pool) // same Exec, Query and QueryRow as your pool`],
+db := mon.Wrap(pool) // same Exec, Query and QueryRow as your pool
+
+// database/sql, GORM or sqlx instead of pgx:
+sqlDB := sql.OpenDB(mon.WrapConnector(stdlib.GetConnector(*cfg)))`],
   ['go test', `m := isowatchtest.New(t, pool, isowatchtest.Tables("accounts"))
 
 isowatchtest.Concurrently(t, 20, func(i int) error {
@@ -818,7 +825,7 @@ function showTab(i) {
 TABS.forEach((t, i) => { const b = document.createElement('button'); b.textContent = t[0]; b.onclick = () => showTab(i); $('#tabs').appendChild(b); });
 showTab(0);
 $('#copy').onclick = () => { const done = () => { $('#copy').textContent = 'Copied'; setTimeout(() => $('#copy').textContent = 'Copy', 1200); }; try { navigator.clipboard.writeText($('#code').dataset.raw).then(done, done); } catch (e) { done(); } };
-const WORKS = ['PostgreSQL 18', 'pgx v5', 'OpenTelemetry', 'Jaeger', 'SigNoz', 'Grafana Tempo', 'Slack alerts', 'Prometheus metrics', 'go test', 'Ruby', 'Python', 'Java', 'Node', 'sqlcommenter'];
+const WORKS = ['PostgreSQL 18', 'pgx v5', 'database/sql', 'GORM', 'sqlx', 'OpenTelemetry', 'Jaeger', 'SigNoz', 'Grafana Tempo', 'Slack alerts', 'Prometheus metrics', 'go test', 'Ruby', 'Python', 'Java', 'Node', 'sqlcommenter'];
 $('#marq').innerHTML = WORKS.concat(WORKS).map(w => `<span>${w}</span>`).join('');
 
 /* ---------- start ---------- */

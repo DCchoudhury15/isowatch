@@ -77,9 +77,9 @@ The first losses still happen, because IsoWatch has to see a problem before it c
 | Buggy endpoints, through the collector (100 deposits) | 91 | none | 99 lost-update spans, 1 write-skew span |
 | Buggy endpoints, everything in Docker (`make demo-up`, 200 deposits) | 182 | none | 198 lost-update and 1 write-skew spans in Jaeger, 182 lost writes counted |
 | Fixed endpoints | 0 | one stays | nothing |
-| Buggy endpoints with protection (`-auto`) | 19 | none (the one leave happens before protection) | 20 lost-update alerts, 1 write-skew, then protected, about 750 to 830 retries |
+| Buggy endpoints with protection (`-auto`) | 18 to 19 | none (the one leave happens before protection) | 20 lost-update alerts, 1 write-skew, then protected, about 800 to 900 retries; all 200 deposits succeed |
 
-There are more alerts than lost writes because each alert is one cycle, and one stale write can form a cycle with several others.
+There are more alerts than lost writes because each alert is one cycle, and one stale write can form a cycle with several others. In the `-auto` runs every deposit holds the one hot row for 5 ms, 20 at once, so the demo sets `MaxRetries: 100`: with the default 20, 7 to 15 of the 200 protected deposits gave up with error 40001 (`load` now prints why requests failed).
 
 ## 6. Speed
 

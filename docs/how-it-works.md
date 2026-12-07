@@ -115,6 +115,15 @@ A cycle, and the alert says: *Stale value written to issue(1): txn B read rows o
 
 Again nothing is guessed. The comment's version is in a count's own result, and the snapshot comes from PostgreSQL. A link is only added when the snapshot proves the writer was still running (or had not started), and only between transactions that overlapped in time.
 
+The same works for an insert guarded by `NOT EXISTS`:
+
+```sql
+INSERT INTO booking (room, day) SELECT $1, $2
+WHERE NOT EXISTS (SELECT 1 FROM booking WHERE room = $1 AND day = $2)
+```
+
+When A and B run this at once, each check finds nothing and each inserts. The check is a read by condition. Its list holds the new row when the new row matches the condition, which `RETURNING` checks on `new.*`, so A's list shows that A's booking matches. B's snapshot shows A was still running, so `B -rw-> A`; the same holds the other way, `A -rw-> B`. A cycle of two: a write skew, with `"phantom": true`.
+
 ## 5c. A count over a join
 
 Gitea also keeps the number of closed issues of each label in the label row, counted with a join:
@@ -207,6 +216,7 @@ IsoWatch can use SERIALIZABLE **only where it has seen a problem**:
 1. You give each kind of transaction a name with `capture.WithName("deposit")`.
 2. When an anomaly happens, `mon.ProtectFrom(anomaly)` marks every named transaction in it as protected.
 3. From then on, `mon.Do` runs protected names at SERIALIZABLE and retries them (with a short, random back off) when PostgreSQL asks.
+4. The protection lasts until `mon.Unprotect`, or, with `Config.ProtectFor`, until that long after the last anomaly. A race that is still in the code is then seen and protected again; a fixed one is not.
 
 **Why every transaction in the cycle, not just one?** PostgreSQL only guarantees SERIALIZABLE between transactions that all use it. If a "deposit" ran at SERIALIZABLE but the "withdraw" it raced with did not, the race could still happen. IsoWatch sees both sides of every cycle, so it protects both.
 

@@ -11,6 +11,7 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 * **PostgreSQL 18 or newer.** IsoWatch needs `RETURNING old.xmin`, which arrived in PostgreSQL 18. `capture.New` returns an error on older servers.
 * **Go with pgx v5 or `database/sql` (pgx's stdlib driver, lib/pq, and libraries on top such as GORM and sqlx), or any language through the [proxy](proxy.md).** With `database/sql`, sending `BEGIN`, `COMMIT` or `ROLLBACK` as SQL text stops tracking on that connection (see [Adding IsoWatch](adopting.md#or-wrap-a-databasesql-connector-gorm-sqlx-libpq)).
 * **Two clusters that are physical copies of each other** (a disk snapshot, `pg_basebackup`, a promoted replica) have the same system identifier and the same xmin on old rows. If both send to one collector, set `Config.Source` (or the proxy's `-source`) to a different name on each. See [Running in production](production.md#3-several-databases).
+* **Tables are found once, at start.** `capture.New` (and the proxy) read the watched tables when they start. A table created later, for example by a migration that runs after the app starts, is not watched until the next start, and its statements are counted as "no watched table". Run migrations before IsoWatch starts.
 * **Watched tables must be plain tables with a primary key.** Views and partitioned tables are refused at startup. With `WatchAll` they are skipped instead, and listed in `mon.SkippedTables()`.
 * **SQL must go through IsoWatch:** `mon.Wrap(pool)`, `mon.Do`, `mon.Begin`, `mon.WrapConnector`, or the proxy. Statements sent on the plain pool, or straight to the database, are not seen, and not counted in the coverage report.
 
@@ -23,9 +24,8 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 | Aggregates (`count`, `sum`, ...) over only a subquery or a join with its own alias, with `FILTER`, or with a volatile function such as `random()` | See "Aggregates" below |
 | Reads inside a `WITH` query, and `WITH RECURSIVE` | See "WITH queries" below |
 | `SELECT` with `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `SELECT INTO` | Kept simple on purpose |
-| Watched tables inside subqueries, or behind a join that has its own alias | Only tables directly in `FROM` (including plain joins) are tracked. One exception: an aggregate subquery in an `UPDATE`'s `SET` or `WHERE`, or a `DELETE`'s `WHERE`, is tracked as a read by condition when it meets the rules below |
-| `MERGE` | Not supported yet |
-| Rows read by `INSERT ... SELECT` or by `UPDATE ... FROM` | The write is tracked, the extra read is not |
+| Watched tables inside subqueries, or behind a join that has its own alias | Only tables directly in `FROM` (including plain joins) are tracked. Two exceptions: an aggregate subquery in an `UPDATE`'s `SET` or `WHERE`, or a `DELETE`'s `WHERE`, and a `NOT EXISTS` that guards an `INSERT ... SELECT`, are tracked as reads by condition when they meet the rules below |
+| Rows read by `INSERT ... SELECT`, by `UPDATE ... FROM`, or from the source of a `MERGE` | The write is tracked, the extra read is not |
 | Several statements in one string, `SendBatch`, `CopyFrom` | Not supported yet. Through `mon.Wrap`, batches and `CopyFrom` are counted as untracked, so the coverage report shows them. The proxy does track pipelined statements sent one by one (the extended protocol), but not several statements in one string |
 | Statements sent through `tx.Raw()` | By design |
 | A table alias named `old` or `new` on a write | It would clash with `RETURNING old.x` |
@@ -34,9 +34,9 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 ## Anomalies it cannot see yet
 
-* **Most phantoms.** A row that another transaction was inserting (or changing so that it matches) is invisible to a read by condition. IsoWatch sees this only for **aggregates** (see "Reads by condition" below), and only once some read of the same condition lists that row while its writer is still in the window. A count that includes its own new row, as Gitea's comment count does, is enough. Not seen yet:
-  * plain `SELECT ... WHERE` without an aggregate: when it returns no rows, there is no row to carry the snapshot, which is exactly the "check nothing exists, then insert" pattern;
-  * `EXISTS (...)` and `INSERT ... SELECT ... WHERE NOT EXISTS`;
+* **Most phantoms.** A row that another transaction was inserting (or changing so that it matches) is invisible to a read by condition. IsoWatch sees this only for **aggregates** and for **inserts guarded by `NOT EXISTS`** (see "Reads by condition" below), and only once some read of the same condition lists that row while its writer is still in the window. A count that includes its own new row, as Gitea's comment count does, is enough, and so is the guarded insert's own new row. Not seen yet:
+  * plain `SELECT ... WHERE` without an aggregate: when it returns no rows, there is no row to carry the snapshot. So the "check nothing exists, then insert" pattern is seen only when the check and the insert are one `INSERT ... SELECT ... WHERE NOT EXISTS` statement, not two statements;
+  * `EXISTS (...)` in a `SELECT`, `NOT EXISTS` under `OR` or correlated with the outer query, and an insert of a row that does not match its own `NOT EXISTS` condition when nothing else lists that row;
   * in an aggregate over a join, rows added to the joined table (only the driving table's condition is followed, see "Aggregates over a join");
   * a missed row that no read of the same condition ever lists, for example when nobody counts again after the insert.
 * **Anomalies across separate transactions** of one request are only found with `group_by: trace` in the collector, or `checker.ByTrace` in your app. By default each database transaction is checked on its own.
@@ -93,7 +93,17 @@ Anything else keeps the old tracking (the rows are still recorded as reads, with
 
 Two reads only count as the same condition when the SQL and the values match exactly. `issue_id = 5` and `issue_id = $1` with 5, or the same value sent as text by one client and as binary by another, are two conditions. That can only hide a phantom, never invent one.
 
-**Cost.** For an aggregate subquery inside an `UPDATE` or `DELETE`, a copy of it runs once more in `RETURNING` to list the rows it read, so the count is computed twice. On an indexed condition (like `issue_id = $1`) that is cheap; on a count over many rows it doubles that work.
+### Inserts guarded by NOT EXISTS
+
+```sql
+INSERT INTO booking (room, day, who)
+SELECT $1, $2, $3
+WHERE NOT EXISTS (SELECT 1 FROM booking WHERE room = $1 AND day = $2)
+```
+
+Two of these at the same time both find nothing and both insert: a double booking. The `NOT EXISTS` is a read by condition with the same rules as above. A row is returned only when the check found nothing, so its list holds no rows of the table. It holds the new row itself when the new row matches the condition, which `RETURNING` checks again on `new.*`. That is how each transaction's check is shown to have missed the other's row. Only a `NOT EXISTS` that is a top level condition of the `INSERT`'s `WHERE` (joined by `AND`) is followed, over one watched table, without `OFFSET`, `GROUP BY`, `DISTINCT` or `FOR UPDATE`; `LIMIT 1` is fine. A unique index on the condition's columns is still the real fix.
+
+**Cost.** For an aggregate subquery inside an `UPDATE` or `DELETE`, a copy of it runs once more in `RETURNING` to list the rows it read, so the count is computed twice. A guarded insert only checks its condition once more on its own new row. On an indexed condition (like `issue_id = $1`) that is cheap; on a count over many rows it doubles that work.
 
 Conditions are compared as text written in one form: `SELECT 1 FROM schema.table WHERE ...`, with the table's own name or alias taken off its columns. So `FROM comment c WHERE c.issue_id = $1` and `FROM comment WHERE issue_id = $1` are the same condition.
 
@@ -121,7 +131,7 @@ Not followed: rows added to the other table (a new issue that joins an existing 
 * It works when checking inside the app (`CheckerSink`), or from the collector through a shared table that the apps read (`protection` in the collector config and `Config.ProtectionStore` in the app, see [Protection from the collector](collector.md#protection-from-the-collector)). The proxy does not protect.
 * Only `Do` and `DoSQL` retry. If you use `Begin` (or `db.BeginTx` with `database/sql`) with a protected name, the transaction runs at SERIALIZABLE but you must handle error 40001 yourself.
 * Retried transactions run your function again. Do not send emails, charge cards or call other services inside it before the commit.
-* On very hot rows, protection means waiting and retries. In the tests (16 workers on one row) it was about 1 to 2 retries per transaction.
+* On very hot rows, protection means waiting and retries. In the tests (16 workers on one row) it was about 1 to 2 retries per transaction. `Do` retries a protected transaction up to `Config.MaxRetries` times (20 by default), waiting a little longer each time (up to 64 ms, with jitter). In a worst case test, 16 workers updating one row with no pause, 1 of 5,120 protected transactions still failed after 20 retries and returned PostgreSQL's error 40001 to the caller. Raise `MaxRetries` if your rows are that hot; a longer wait between retries did not help and made the slowest transactions up to 4 times slower.
 * Without a `ProtectionStore`, protection lives in memory: a restart forgets it, and each replica only protects what its own checker saw. With a store, every replica reads the same list and it survives restarts (see [Running in production](production.md#2-share-protection-across-replicas)).
 
 ## Things to know

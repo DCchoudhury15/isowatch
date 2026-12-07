@@ -107,6 +107,13 @@ collector image are released together with the same version. See
   statement when it would be tracked on its own. Reads inside a `WITH`
   query are not followed. On Listmonk, tracked statements went from 34% to
   79%.
+- `INSERT ... SELECT ... WHERE NOT EXISTS (...)`: the check is a read by
+  condition, and the new row is listed as matching it when it does. Two
+  such inserts at once that both insert (a double booking) are reported as
+  a write skew, also through the proxy.
+- `MERGE` is tracked: its writes, with `RETURNING old/new` like `UPDATE`,
+  also through the proxy. The rows it reads from its source are not
+  followed.
 - `capture`: less work per statement in the app. Keys are hashed from the
   bytes PostgreSQL sent without building strings first (the keys are the
   same as before), a read and a write of the same row hash the key once,
@@ -142,6 +149,11 @@ collector image are released together with the same version. See
   (`protection.NewPostgres`). With `Config.ProtectionStore`, a name protected
   on one replica reaches every replica within `ProtectionPoll` (5s by
   default). A store that is down never breaks the app.
+- Protection that ends: with `Config.ProtectFor`, a name that `ProtectFrom`
+  protects runs at SERIALIZABLE for that long after the last anomaly it was
+  in. The end is kept in the table's `expires_at` column, so every replica
+  stops at the same time. A table made earlier gets the column on first use
+  when the app owns it, and works as before when it does not.
 - `isowatchtest`: fails `go test` with a readable report when IsoWatch sees an
   anomaly, unless the test expects it (`ExpectAnomaly`). `Concurrently` runs a
   function many times at once so races really happen.
@@ -168,6 +180,12 @@ collector image are released together with the same version. See
   work as is. The URL is never logged.
 - `protection`: writes the names in each anomaly to the same table the apps
   read, so the collector protects transactions for every replica.
+  `protection.duration` ends a name's protection that long after the last
+  anomaly it was in.
+- `isowatch_lost_writes` is counted per table (the `table` label), also
+  when one measurement has writes on several tables. An issue gets the lost
+  writes of a table only when it is the only active issue on it, so two bugs
+  on one table never get each other's counts.
 - Prometheus alert rules in `collector/alerts.yaml`, with tests
   (`make test-alerts`).
 
@@ -184,6 +202,7 @@ collector image are released together with the same version. See
   Anomalies go to its log, or every transaction to the collector
   (`-sink otlp`). `/stats` and `/coverage` show what it saw; with
   `-sink otlp`, `/stats` also shows sent, dropped and failed spans.
+  It does not start when its `-http` address is taken.
 - `capture.Recorder` (with `Monitor.Plan` and `Monitor.CountUntracked`)
   records transactions for programs that run the SQL themselves, like the
   proxy.
@@ -193,10 +212,15 @@ collector image are released together with the same version. See
 - The collector image `ghcr.io/dcchoudhury15/isowatch-collector` for
   linux/amd64 and linux/arm64. It runs as a non-root user, serves a health
   check on port 13133 and the metrics on port 8888.
+- The proxy image `ghcr.io/dcchoudhury15/isowatch-proxy` for linux/amd64
+  and linux/arm64: a static binary on a distroless base, non-root.
+- `examples/trials`: scripts that run Gitea and Listmonk through the proxy
+  and print what it found.
 - Collector binaries for linux and darwin (amd64, arm64) on each GitHub
   release.
 - `examples/bank`: a demo service with a lost update and a write skew bug,
-  fixed versions of both, a load generator, and `go test` examples.
+  fixed versions of both, a load generator that prints why requests failed,
+  and `go test` examples.
 - Docker Compose demo with PostgreSQL 18, Jaeger and the collector.
 - CI with real PostgreSQL 18 tests, and a release workflow.
 - Docs: [installing](docs/install.md), [the proxy](docs/proxy.md), [adding IsoWatch to an existing app](docs/adopting.md),
