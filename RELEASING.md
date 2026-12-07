@@ -14,7 +14,7 @@ The release workflow ([.github/workflows/release.yml](.github/workflows/release.
 1. checks that the version, the processor's `go.mod`, `CHANGELOG.md` and the processor tag are right ([scripts/check-release.sh](scripts/check-release.sh)),
 2. runs every CI check, including the PostgreSQL 18 tests,
 3. builds the collector for Linux and macOS, on amd64 and arm64,
-4. pushes the image `ghcr.io/dcchoudhury15/isowatch-collector:X.Y.Z` (and `:latest`) for linux/amd64 and linux/arm64,
+4. pushes the images `ghcr.io/dcchoudhury15/isowatch-collector:X.Y.Z` and `ghcr.io/dcchoudhury15/isowatch-proxy:X.Y.Z` (and `:latest`) for linux/amd64 and linux/arm64,
 5. creates the GitHub release with the archives, `checksums.txt` and the notes from `CHANGELOG.md`,
 6. installs the library and the processor from the public Go proxy, and builds a collector with ocb from them, the way a user would.
 
@@ -59,11 +59,12 @@ Nothing is built or published unless step 1 passes, and nothing is published unl
 
 7. Watch the release workflow on the Actions tab, or with `gh run watch`.
 
-8. After the **first** release only: a new GHCR package can start out private. Open the package page (your GitHub profile, then Packages, then `isowatch-collector`), and under Package settings set the visibility to public. Check that it worked while logged out of GHCR:
+8. After the **first** release only: a new GHCR package can start out private. Open each package page (your GitHub profile, then Packages, then `isowatch-collector`, and the same for `isowatch-proxy`), and under Package settings set the visibility to public. Check that it worked while logged out of GHCR:
 
    ```bash
    docker logout ghcr.io
    docker pull ghcr.io/dcchoudhury15/isowatch-collector:X.Y.Z
+   docker pull ghcr.io/dcchoudhury15/isowatch-proxy:X.Y.Z
    ```
 
 ## Pre-releases

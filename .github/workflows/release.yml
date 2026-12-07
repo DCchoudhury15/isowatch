@@ -5,8 +5,9 @@
 # 2. ci          all checks from ci.yml, including PostgreSQL 18 tests
 # 3. binaries    the collector for linux and darwin, amd64 and arm64
 # 4. image       ghcr.io/dcchoudhury15/isowatch-collector:<version> and :latest
-# 5. release     a GitHub release with the binaries and notes from CHANGELOG.md
-# 6. go-modules  installs the library and the processor from the public Go
+# 5. proxy-image ghcr.io/dcchoudhury15/isowatch-proxy:<version> and :latest
+# 6. release     a GitHub release with the binaries and notes from CHANGELOG.md
+# 7. go-modules  installs the library and the processor from the public Go
 #                proxy, the way a user would
 name: release
 
@@ -19,6 +20,7 @@ permissions:
 
 env:
   COLLECTOR_IMAGE: ghcr.io/dcchoudhury15/isowatch-collector
+  PROXY_IMAGE: ghcr.io/dcchoudhury15/isowatch-proxy
   BUILDER_VERSION: v0.162.0
 
 jobs:
@@ -117,50 +119,51 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # Placeholder for the isowatch-proxy image. Turn it on when
-  # docker/proxy.Dockerfile exists, and add proxy-image to release.needs.
-  #
-  # proxy-image:
-  #   name: Proxy image
-  #   needs: ci
-  #   runs-on: ubuntu-latest
-  #   permissions:
-  #     contents: read
-  #     packages: write
-  #   steps:
-  #     - uses: actions/checkout@v7
-  #     - uses: docker/setup-buildx-action@v4
-  #     - uses: docker/login-action@v4
-  #       with:
-  #         registry: ghcr.io
-  #         username: ${{ github.actor }}
-  #         password: ${{ secrets.GITHUB_TOKEN }}
-  #     - id: meta
-  #       uses: docker/metadata-action@v6
-  #       env:
-  #         DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
-  #       with:
-  #         images: ghcr.io/dcchoudhury15/isowatch-proxy
-  #         tags: |
-  #           type=semver,pattern={{version}}
-  #         flavor: |
-  #           latest=auto
-  #     - uses: docker/build-push-action@v7
-  #       with:
-  #         context: .
-  #         file: docker/proxy.Dockerfile
-  #         platforms: linux/amd64,linux/arm64
-  #         push: true
-  #         build-args: |
-  #           VERSION=${{ steps.meta.outputs.version }}
-  #           REVISION=${{ github.sha }}
-  #         tags: ${{ steps.meta.outputs.tags }}
-  #         labels: ${{ steps.meta.outputs.labels }}
-  #         annotations: ${{ steps.meta.outputs.annotations }}
+  proxy-image:
+    name: Proxy image
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      # The Dockerfile cross-compiles the C parser with a cross compiler,
+      # so no QEMU is needed for arm64.
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ env.PROXY_IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+          flavor: |
+            latest=auto
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/proxy.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha,scope=proxy
+          cache-to: type=gha,mode=max,scope=proxy
 
   release:
     name: GitHub release
-    needs: [binaries, image]
+    needs: [binaries, image, proxy-image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -189,6 +192,8 @@ jobs:
           {
             echo
             echo "Collector image: \`docker pull $COLLECTOR_IMAGE:$version\`"
+            echo
+            echo "Proxy image: \`docker pull $PROXY_IMAGE:$version\`"
             echo
             echo "Go library: \`go get github.com/DCchoudhury15/isowatch@$GITHUB_REF_NAME\`"
             echo
