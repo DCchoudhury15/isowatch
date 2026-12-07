@@ -75,7 +75,7 @@ func (m *Monitor) loadTables(ctx context.Context, db Querier) error {
 			case len(pk) == 0:
 				m.skipped = append(m.skipped, SkippedTable{Table: q, Reason: "no primary key"})
 			default:
-				m.tables[q] = &rewrite.Table{Schema: schema, Name: name, PK: pk, Unqualified: unqualified, Columns: cols, RowSecurity: rls}
+				m.tables[q] = &rewrite.Table{Schema: schema, Name: name, PK: pk, Unqualified: unqualified, Columns: cols, RowSecurity: rls, Qualified: schema + "." + name}
 			}
 		}
 	}

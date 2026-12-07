@@ -44,7 +44,10 @@ done:
 		}
 	}
 	p := m.plan(sql)
-	return p.SQL, append(lead, args...), p, nil
+	if len(lead) > 0 {
+		args = append(lead, args...)
+	}
+	return p.SQL, args, p, nil
 }
 
 // unchangedPlan is the plan for a statement IsoWatch runs unchanged for a

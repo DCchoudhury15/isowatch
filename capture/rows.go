@@ -17,6 +17,7 @@ type rows struct {
 	stmt  int
 	q     int
 	pids  []string // names of the statement's conditions, see predIDs
+	buf   [12]any  // Scan's destinations, reused from row to row
 }
 
 var _ pgx.Rows = (*rows)(nil)
@@ -60,9 +61,18 @@ func (r *rows) Next() bool {
 // Scan fills dest with the visible columns. nil destinations make pgx skip
 // the hidden columns.
 func (r *rows) Scan(dest ...any) error {
-	all := make([]any, len(dest)+r.plan.Hidden)
+	n := len(dest) + r.plan.Hidden
+	var all []any
+	if n <= len(r.buf) {
+		all = r.buf[:n]
+	} else {
+		all = make([]any, n)
+	}
 	copy(all, dest)
-	return r.inner.Scan(all...)
+	clear(all[len(dest):])
+	err := r.inner.Scan(all...)
+	clear(all[:len(dest)]) // keep no pointers to the app's variables
+	return err
 }
 
 func (r *rows) Values() ([]any, error) {

@@ -5,7 +5,6 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -161,8 +160,7 @@ func (t *Tx) recordPreds(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []st
 		if pr.Col >= len(hidden) || hidden[pr.Col] == nil {
 			continue
 		}
-		var rowsRead [][]*string
-		if err := json.Unmarshal(hidden[pr.Col], &rowsRead); err != nil {
+		if !t.rl.parse(hidden[pr.Col]) {
 			continue
 		}
 		var pi int32 // 1 + index in Txn.Preds, or 0
@@ -170,15 +168,10 @@ func (t *Tx) recordPreds(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []st
 			t.txn.Preds = append(t.txn.Preds, history.PredRead{Stmt: stmt, Q: q, Table: pr.Table.QualifiedName(), Pred: ids[i], Snap: snap})
 			pi = int32(len(t.txn.Preds))
 		}
-		for _, r := range rowsRead {
-			if len(r) != 1+len(pr.Table.PK) {
+		for ri := 0; ri < t.rl.rows(); ri++ {
+			vals := t.rl.row(ri)
+			if len(vals) != 1+len(pr.Table.PK) {
 				continue
-			}
-			vals := make([][]byte, len(r))
-			for j, v := range r {
-				if v != nil {
-					vals[j] = []byte(*v)
-				}
 			}
 			x, key, ok := t.decode(vals)
 			if !ok {
@@ -197,6 +190,28 @@ func (t *Tx) recordPreds(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []st
 				continue
 			}
 			t.txn.Reads = append(t.txn.Reads, history.Read{Table: pr.Table.QualifiedName(), Key: key, Xmin: x, Stmt: stmt, Q: q, P: pi})
+		}
+	}
+}
+
+// recordWriteLists records the rows written inside WITH (see
+// rewrite.WriteList): a JSON list of [old xmin, old pk..., new xmin, new
+// pk...] for each row.
+func (t *Tx) recordWriteLists(p *rewrite.Plan, stmt, q int, hidden [][]byte) {
+	for _, wl := range p.WriteLists {
+		if wl.Col >= len(hidden) || hidden[wl.Col] == nil {
+			continue
+		}
+		if !t.rl.parse(hidden[wl.Col]) {
+			continue
+		}
+		n := 1 + len(wl.Table.PK)
+		for ri := 0; ri < t.rl.rows(); ri++ {
+			vals := t.rl.row(ri)
+			if len(vals) != 2*n {
+				continue
+			}
+			t.addWrite(wl.Table, vals[:n], vals[n:], stmt, q)
 		}
 	}
 }

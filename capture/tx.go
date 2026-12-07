@@ -1,11 +1,12 @@
 package capture
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"strconv"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,7 +34,16 @@ type Tx struct {
 	beginCtx context.Context
 	txn      history.Txn
 	stmt     int
+	// The SQL of each statement index, as the app sent it: in origs for
+	// the first few, then in queries.
+	origs    []string
+	origBuf  [4]string
 	queries  map[string]int
+	keyIn    []byte // see decode
+	lastIn   []byte
+	lastKey  string
+	inBuf    [2][24]byte // first room for keyIn and lastIn
+	rl       rowList     // parsed lists of rows, reused
 	sps      []savepoint
 	done     bool
 	cut      bool // reads past Config.MaxReads were not recorded
@@ -89,7 +99,6 @@ func (m *Monitor) Begin(ctx context.Context, db TxStarter, opts pgx.TxOptions, o
 		m:        m,
 		tx:       tx,
 		beginCtx: ctx,
-		queries:  map[string]int{},
 		txn: history.Txn{
 			ID:        newID(),
 			Name:      bo.name,
@@ -192,15 +201,41 @@ func (t *Tx) after(p *rewrite.Plan) {
 // queryIndex stores normalized SQL once per transaction. normalized is the
 // plan's copy of it, if it has one.
 func (t *Tx) queryIndex(original, normalized string) int {
-	if q, ok := t.queries[original]; ok {
-		return q
+	if t.queries != nil {
+		if q, ok := t.queries[original]; ok {
+			return q
+		}
+	} else {
+		for i, o := range t.origs {
+			if o == original {
+				return i
+			}
+		}
 	}
 	q := len(t.txn.Statements)
 	if normalized == "" {
 		normalized = rewrite.Normalize(original)
 	}
+	if t.txn.Statements == nil {
+		t.txn.Statements = make([]string, 0, 4)
+	}
 	t.txn.Statements = append(t.txn.Statements, normalized)
-	t.queries[original] = q
+	switch {
+	case t.queries != nil:
+		t.queries[original] = q
+	case len(t.origs) < len(t.origBuf):
+		if t.origs == nil {
+			t.origs = t.origBuf[:0]
+		}
+		t.origs = append(t.origs, original)
+	default:
+		t.queries = make(map[string]int, 2*len(t.origs))
+		for i, o := range t.origs {
+			t.queries[o] = i
+		}
+		t.queries[original] = q
+		t.origs = nil
+	}
 	return q
 }
 
@@ -326,8 +361,11 @@ func (t *Tx) Rollback(ctx context.Context) error {
 // record turns the hidden column values of one row into reads or writes.
 // ids name the statement's conditions (see predIDs).
 func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []string) {
-	if len(p.Preds) > 0 && t.predStmt != stmt+1 {
+	// Lists of rows come once per statement: in every row of a RETURNING,
+	// or only in the first row of a SELECT that can return many.
+	if (len(p.Preds) > 0 || len(p.WriteLists) > 0) && t.predStmt != stmt+1 && hasLists(p, hidden) {
 		t.predStmt = stmt + 1
+		t.recordWriteLists(p, stmt, q, hidden)
 		t.recordPreds(p, stmt, q, hidden, ids)
 	}
 	if p.Kind == rewrite.AggRead {
@@ -350,27 +388,48 @@ func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []string)
 				Table: g.Table.QualifiedName(), Key: key, Xmin: x, Stmt: stmt, Q: q,
 			})
 		case rewrite.Write:
-			oldX, oldKey, hasOld := t.decode(hidden[pos : pos+n])
-			newX, newKey, hasNew := t.decode(hidden[pos+n : pos+2*n])
+			t.addWrite(g.Table, hidden[pos:pos+n], hidden[pos+n:pos+2*n], stmt, q)
 			pos += 2 * n
-			if !hasOld && !hasNew {
-				continue
-			}
-			w := history.Write{Table: g.Table.QualifiedName(), Stmt: stmt, Q: q}
-			if hasOld {
-				w.OldXmin, w.OldKey = oldX, oldKey
-			}
-			if hasNew {
-				w.NewXmin, w.NewKey = newX, newKey
-				if !t.txn.Owns(newX) {
-					// The xmin of a version we just wrote is our own xid
-					// (or a savepoint's sub-xid).
-					t.txn.Xids = append(t.txn.Xids, newX)
-				}
-			}
-			t.txn.Writes = append(t.txn.Writes, w)
 		}
 	}
+}
+
+// addWrite records one written row from its old and new "xmin, pk..."
+// values; a side that is all NULL does not exist.
+func (t *Tx) addWrite(tbl *rewrite.Table, oldVals, newVals [][]byte, stmt, q int) {
+	oldX, oldKey, hasOld := t.decode(oldVals)
+	newX, newKey, hasNew := t.decode(newVals)
+	if !hasOld && !hasNew {
+		return
+	}
+	w := history.Write{Table: tbl.QualifiedName(), Stmt: stmt, Q: q}
+	if hasOld {
+		w.OldXmin, w.OldKey = oldX, oldKey
+	}
+	if hasNew {
+		w.NewXmin, w.NewKey = newX, newKey
+		if !t.txn.Owns(newX) {
+			// The xmin of a version we just wrote is our own xid (or a
+			// savepoint's sub-xid).
+			t.txn.Xids = append(t.txn.Xids, newX)
+		}
+	}
+	t.txn.Writes = append(t.txn.Writes, w)
+}
+
+// hasLists reports whether this row carries the statement's lists of rows.
+func hasLists(p *rewrite.Plan, hidden [][]byte) bool {
+	for _, pr := range p.Preds {
+		if pr.Col < len(hidden) && hidden[pr.Col] != nil {
+			return true
+		}
+	}
+	for _, w := range p.WriteLists {
+		if w.Col < len(hidden) && hidden[w.Col] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // full reports whether the transaction already recorded Config.MaxReads
@@ -391,13 +450,38 @@ func (t *Tx) decode(vals [][]byte) (uint32, string, bool) {
 	if len(vals) == 0 || vals[0] == nil {
 		return 0, "", false
 	}
-	x, err := strconv.ParseUint(string(vals[0]), 10, 32)
-	if err != nil {
+	x, ok := parseXmin(vals[0])
+	if !ok {
 		return 0, "", false
 	}
-	keys := make([]string, len(vals)-1)
-	for i, v := range vals[1:] {
-		keys[i] = string(v)
+	// A read and an update of the same row give the same key: keep the
+	// last one.
+	if t.keyIn == nil {
+		t.keyIn, t.lastIn = t.inBuf[0][:0], t.inBuf[1][:0]
 	}
-	return uint32(x), t.m.key(keys), true
+	t.keyIn = keyInput(t.keyIn[:0], vals[1:])
+	if t.lastKey == "" || !bytes.Equal(t.keyIn, t.lastIn) {
+		t.lastKey = t.m.keyOf(vals[1:], t.keyIn)
+		t.lastIn = append(t.lastIn[:0], t.keyIn...)
+	}
+	return x, t.lastKey, true
+}
+
+// parseXmin reads a decimal xid of at most 32 bits, as strconv.ParseUint
+// does, without making a string.
+func parseXmin(b []byte) (uint32, bool) {
+	if len(b) == 0 || len(b) > 10 {
+		return 0, false
+	}
+	var x uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		x = x*10 + uint64(c-'0')
+	}
+	if x > math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(x), true
 }

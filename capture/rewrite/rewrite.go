@@ -54,10 +54,19 @@ type Table struct {
 	// The same condition may then choose different rows for different
 	// users, so it is not used as a condition.
 	RowSecurity bool
+	// Qualified is schema.name, kept so it is not built again for every
+	// row. The catalogs fill it in; when it is empty, QualifiedName builds
+	// it.
+	Qualified string
 }
 
 // QualifiedName returns schema.name.
-func (t *Table) QualifiedName() string { return t.Schema + "." + t.Name }
+func (t *Table) QualifiedName() string {
+	if t.Qualified != "" {
+		return t.Qualified
+	}
+	return t.Schema + "." + t.Name
+}
 
 // Catalog finds watched tables.
 type Catalog interface {
@@ -120,6 +129,9 @@ type Plan struct {
 	// Snap is 1 + the index of the hidden column that holds the
 	// statement's snapshot, or 0 when there is none.
 	Snap int
+	// WriteLists are the rows written by INSERT, UPDATE or DELETE inside
+	// WITH (see lists.go).
+	WriteLists []WriteList
 }
 
 // Generic reasons that Make replaces with a more precise one when the
@@ -193,10 +205,15 @@ func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog, o Options
 	var p *Plan
 	switch {
 	case stmt.GetSelectStmt() != nil:
-		p = planSelect(stmt.GetSelectStmt(), cat, o)
+		if s := stmt.GetSelectStmt(); s.WithClause != nil {
+			p = planSelectWith(s, tree, cat, o)
+		} else {
+			p = planSelect(s, cat, o)
+		}
 	case stmt.GetUpdateStmt() != nil:
 		u := stmt.GetUpdateStmt()
-		p = planWrite(u.Relation, &u.ReturningList, u.FromClause, cat)
+		wc := withCatalog(u.WithClause, cat)
+		p = planWrite(u.Relation, &u.ReturningList, u.FromClause, wc)
 		if p.Kind == Write {
 			exprs := []*pg_query.Node{u.WhereClause}
 			for _, t := range u.TargetList {
@@ -204,17 +221,24 @@ func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog, o Options
 					exprs = append(exprs, rt.Val)
 				}
 			}
-			addConditions(p, &u.ReturningList, exprs, cat, o)
+			addConditions(p, &u.ReturningList, exprs, wc, o)
+			writesInWith(p, u.WithClause, tree, wc, &u.ReturningList)
 		}
 	case stmt.GetDeleteStmt() != nil:
 		d := stmt.GetDeleteStmt()
-		p = planWrite(d.Relation, &d.ReturningList, d.UsingClause, cat)
+		wc := withCatalog(d.WithClause, cat)
+		p = planWrite(d.Relation, &d.ReturningList, d.UsingClause, wc)
 		if p.Kind == Write {
-			addConditions(p, &d.ReturningList, []*pg_query.Node{d.WhereClause}, cat, o)
+			addConditions(p, &d.ReturningList, []*pg_query.Node{d.WhereClause}, wc, o)
+			writesInWith(p, d.WithClause, tree, wc, &d.ReturningList)
 		}
 	case stmt.GetInsertStmt() != nil:
 		i := stmt.GetInsertStmt()
-		p = planWrite(i.Relation, &i.ReturningList, nil, cat)
+		wc := withCatalog(i.WithClause, cat)
+		p = planWrite(i.Relation, &i.ReturningList, nil, wc)
+		if p.Kind == Write {
+			writesInWith(p, i.WithClause, tree, wc, &i.ReturningList)
+		}
 	case stmt.GetMergeStmt() != nil:
 		if _, ok := lookup(stmt.GetMergeStmt().Relation, cat); ok {
 			return &Plan{Kind: Untracked, SQL: sql, Reason: "MERGE is not supported yet"}
@@ -361,7 +385,7 @@ func planSelect(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 	case s.WithClause != nil:
 		return &Plan{Kind: Untracked, Reason: "WITH query"}
 	case len(s.GroupClause) > 0 || s.GroupDistinct || s.HavingClause != nil:
-		return &Plan{Kind: Untracked, Reason: "GROUP BY or HAVING"}
+		return planGrouped(s, cat, o)
 	case len(s.DistinctClause) > 0:
 		return &Plan{Kind: Untracked, Reason: "DISTINCT"}
 	case len(s.WindowClause) > 0:
@@ -534,6 +558,11 @@ func planAggregate(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 	// snapshot is returned too, so the checker can tell which rows the
 	// aggregate could not see.
 	preds, cols, ok := aggReads(s, cat, o, 0, false)
+	if !ok && !single && s.WithClause == nil {
+		// An outer join, more tables, or a subquery in FROM: the rows of
+		// each watched table directly in FROM, without a condition.
+		preds, cols, ok = tableLists(s, cat, o, 0)
+	}
 	if !ok {
 		if single {
 			return &Plan{Kind: Untracked, Reason: "aggregate template error"}

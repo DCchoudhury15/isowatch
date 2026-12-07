@@ -55,10 +55,20 @@ func TestRewrittenSQLRunsOnPostgres(t *testing.T) {
 		"INSERT INTO accounts (id, balance) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET balance = excluded.balance",
 		"INSERT INTO accounts (id, balance) VALUES (1, 2) ON CONFLICT DO NOTHING",
 		"DELETE FROM seats WHERE show_id = 1",
+		"SELECT count(*) FROM accounts a LEFT JOIN users u ON u.id = a.id",
+		"SELECT balance, count(*) FROM accounts GROUP BY balance ORDER BY 2 DESC",
+		"SELECT s.show_id, count(*) FROM seats s JOIN accounts a ON a.id = s.show_id GROUP BY s.show_id HAVING count(*) > $1",
+		"WITH sub AS (INSERT INTO accounts (id, balance) VALUES (9001, 0) RETURNING id), s2 AS (INSERT INTO seats (show_id, seat_no) VALUES ((SELECT id FROM sub), 1)) SELECT id FROM sub",
+		"WITH u AS (UPDATE accounts SET balance = balance - 1 WHERE id = $1 RETURNING id) SELECT seats.seat_no FROM seats JOIN u ON seats.show_id = u.id",
+		"WITH gone AS (DELETE FROM seats WHERE show_id = $1 RETURNING seat_no) UPDATE accounts SET balance = balance + (SELECT count(*) FROM gone) WHERE id = $1",
+		"WITH u AS (UPDATE accounts SET balance = 0 WHERE id = $1 RETURNING id) SELECT seat_no FROM seats WHERE show_id = (SELECT id FROM u) FOR UPDATE",
+		"WITH sub AS (INSERT INTO accounts (id) VALUES (9002) RETURNING *) SELECT id FROM sub",
+		"WITH x AS (SELECT 1) SELECT id FROM accounts",
 	}
 	for _, q := range queries {
 		p := Make(q, cat)
-		if p.Kind != Read && p.Kind != Write {
+		if p.Kind != Read && p.Kind != Write && p.Kind != AggRead {
+			t.Errorf("not tracked (%s): %s", p.Reason, q)
 			continue
 		}
 		sql := params.ReplaceAllString(p.SQL, "1")
@@ -216,5 +226,165 @@ func TestJoinAggregateOnPostgres(t *testing.T) {
 	}
 	if d, j := keys(drive), keys(joined); stored != 2 || fmt.Sprint(d) != "[1 2 3]" || fmt.Sprint(j) != "[1 2 3]" {
 		t.Fatalf("stored %d, listed %v and %v", stored, d, j)
+	}
+}
+
+// GROUP BY and writes inside WITH: the app sees the same rows as without
+// IsoWatch, and the lists hold the rows read or written, once. Set
+// ISOWATCH_TEST_DSN to run it.
+func TestListsOnPostgres(t *testing.T) {
+	dsn := os.Getenv("ISOWATCH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ISOWATCH_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	sfx := fmt.Sprint(rand.Int63())
+	acc, seat := "iw_acc_"+sfx, "iw_seat_"+sfx
+	for _, q := range []string{
+		"CREATE TABLE " + acc + " (id int PRIMARY KEY, owner text, balance int)",
+		"CREATE TABLE " + seat + " (show_id int, seat_no int, PRIMARY KEY (show_id, seat_no))",
+		"INSERT INTO " + acc + " VALUES (1, 'ann', 10), (2, 'ann', 20), (3, 'bob', 30), (4, 'cy', 40)",
+	} {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer conn.Exec(context.Background(), "DROP TABLE "+acc+", "+seat)
+	c := fakeCatalog{
+		"public." + acc:  {Schema: "public", Name: acc, PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "owner", "balance"}},
+		"public." + seat: {Schema: "public", Name: seat, PK: []string{"show_id", "seat_no"}, Unqualified: true, Columns: []string{"show_id", "seat_no"}},
+	}
+	// run returns the visible rows as text, and the hidden columns of
+	// each row.
+	run := func(sql string, hidden int, args ...any) ([]string, [][]*string) {
+		t.Helper()
+		rows, err := conn.Query(ctx, sql, args...)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		defer rows.Close()
+		var vis []string
+		var hid [][]*string
+		for rows.Next() {
+			vals, err := rows.Values()
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := len(vals) - hidden
+			vis = append(vis, fmt.Sprint(vals[:n]))
+			h := make([]*string, hidden)
+			for i, v := range vals[n:] {
+				if v != nil {
+					s := fmt.Sprint(v)
+					h[i] = &s
+				}
+			}
+			hid = append(hid, h)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		return vis, hid
+	}
+	keysOf := func(list string) []string {
+		var rows [][]*string
+		if err := json.Unmarshal([]byte(list), &rows); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range rows {
+			k := ""
+			for _, v := range r[1:] {
+				if v == nil {
+					k += "-"
+				} else {
+					k += *v
+				}
+				k += "/"
+			}
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	grouped := "SELECT owner, count(*), sum(balance) FROM " + acc + " WHERE balance > $1 GROUP BY owner HAVING count(*) >= 1 ORDER BY owner"
+	p := Make(grouped, c)
+	if p.Kind != AggRead || len(p.Preds) != 1 || p.Snap == 0 {
+		t.Fatalf("plan %+v", p)
+	}
+	want, _ := run(grouped, 0, 15)
+	got, hid := run(p.SQL, p.Hidden, 15)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("GROUP BY results changed:\n got  %v\n want %v", got, want)
+	}
+	filled := 0
+	for _, h := range hid {
+		if h[p.Preds[0].Col] != nil {
+			filled++
+			if k := keysOf(*h[p.Preds[0].Col]); fmt.Sprint(k) != "[2/ 3/ 4/]" || h[p.Snap-1] == nil {
+				t.Fatalf("listed %v, snapshot %v", k, h[p.Snap-1])
+			}
+		}
+	}
+	if filled != 1 {
+		t.Fatalf("the list should be in exactly one row, it is in %d", filled)
+	}
+
+	ins := "WITH sub AS (INSERT INTO " + acc + " (id, owner, balance) VALUES ($1, 'dee', 0), ($2, 'dee', 0) RETURNING id), s2 AS (INSERT INTO " + seat +
+		" (show_id, seat_no) SELECT id, 1 FROM sub) SELECT id FROM sub ORDER BY id"
+	p = Make(ins, c)
+	if p.Kind != AggRead || len(p.WriteLists) != 2 {
+		t.Fatalf("plan %+v\n%s", p, p.SQL)
+	}
+	got, hid = run(p.SQL, p.Hidden, 10, 11)
+	if fmt.Sprint(got) != "[[10] [11]]" {
+		t.Fatalf("WITH results changed: %v", got)
+	}
+	filled = 0
+	for _, h := range hid {
+		if h[p.WriteLists[0].Col] == nil {
+			continue
+		}
+		filled++
+		var rows [][]*string
+		if err := json.Unmarshal([]byte(*h[p.WriteLists[0].Col]), &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 2 || rows[0][0] != nil || rows[0][1] != nil || rows[0][2] == nil || rows[0][3] == nil {
+			t.Fatalf("inserted rows: %v", *h[p.WriteLists[0].Col])
+		}
+		if k := keysOf(*h[p.WriteLists[1].Col]); len(k) != 2 {
+			t.Fatalf("seat rows: %v", *h[p.WriteLists[1].Col])
+		}
+	}
+	if filled != 1 {
+		t.Fatalf("the lists should be in exactly one row, they are in %d", filled)
+	}
+
+	del := "WITH gone AS (DELETE FROM " + seat + " WHERE show_id = $1 RETURNING seat_no) UPDATE " + acc + " SET balance = balance + (SELECT count(*) FROM gone) WHERE id = $1"
+	p = Make(del, c)
+	if p.Kind != Write || len(p.WriteLists) != 1 {
+		t.Fatalf("plan %+v", p)
+	}
+	_, hid = run(p.SQL, p.Hidden, 10)
+	if len(hid) != 1 || hid[0][p.WriteLists[0].Col] == nil {
+		t.Fatalf("hidden %v", hid)
+	}
+	var gone [][]*string
+	if err := json.Unmarshal([]byte(*hid[0][p.WriteLists[0].Col]), &gone); err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 || gone[0][0] == nil || gone[0][3] != nil {
+		t.Fatalf("deleted rows: %s", *hid[0][p.WriteLists[0].Col])
+	}
+	var bal int
+	if err := conn.QueryRow(ctx, "SELECT balance FROM "+acc+" WHERE id = 10").Scan(&bal); err != nil || bal != 1 {
+		t.Fatalf("balance %d, %v", bal, err)
 	}
 }

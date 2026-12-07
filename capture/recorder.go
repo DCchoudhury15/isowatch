@@ -30,8 +30,7 @@ type Stmt struct {
 // server default until the caller changes Txn().Isolation.
 func (m *Monitor) NewRecorder() *Recorder {
 	return &Recorder{t: Tx{
-		m:       m,
-		queries: map[string]int{},
+		m: m,
 		txn: history.Txn{
 			ID:        newID(),
 			Source:    m.source,

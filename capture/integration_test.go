@@ -1123,3 +1123,119 @@ func TestLockedJoinRecountStaysQuiet(t *testing.T) {
 		}
 	}
 }
+
+// A lost update whose write is inside WITH: both read the balance, then
+// write it through WITH u AS (UPDATE ...). The main query is a SELECT
+// (as Listmonk writes them) or an INSERT into a ledger.
+func TestLostUpdateThroughWith(t *testing.T) {
+	for _, main := range []string{"select", "insert"} {
+		t.Run(main, func(t *testing.T) {
+			pool := testPool(t)
+			acct := table(t, pool, "id int PRIMARY KEY, balance int NOT NULL")
+			ledger := table(t, pool, "id serial PRIMARY KEY, acct_id int, amount int")
+			if _, err := pool.Exec(context.Background(), fmt.Sprintf("INSERT INTO %s VALUES (1, 100)", acct)); err != nil {
+				t.Fatal(err)
+			}
+			m, col := monitor(t, pool, acct, ledger)
+			ctx := context.Background()
+			write := fmt.Sprintf("WITH u AS (UPDATE %s SET balance = $1 WHERE id = 1 RETURNING id) SELECT id FROM u", acct)
+			if main == "insert" {
+				write = fmt.Sprintf("WITH u AS (UPDATE %s SET balance = $1 WHERE id = 1 RETURNING id) INSERT INTO %s (acct_id, amount) SELECT id, 10 FROM u", acct, ledger)
+			}
+			run := func(tx *Tx, balance int) {
+				t.Helper()
+				if main == "select" {
+					var id int
+					if err := tx.QueryRow(ctx, write, balance).Scan(&id); err != nil || id != 1 {
+						t.Fatalf("id %d, %v", id, err)
+					}
+					return
+				}
+				if _, err := tx.Exec(ctx, write, balance); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", acct)
+			a, _ := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("deposit"))
+			b, _ := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("deposit"))
+			var ba, bb int
+			if err := a.QueryRow(ctx, read).Scan(&ba); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.QueryRow(ctx, read).Scan(&bb); err != nil {
+				t.Fatal(err)
+			}
+			run(a, ba+10)
+			if err := a.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			run(b, bb+20)
+			if err := b.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := col.all()
+			if len(got) != 1 || got[0].Kind != checker.LostUpdate {
+				t.Fatalf("want 1 lost update, got %+v", got)
+			}
+			if s := m.Stats(); s.Untracked != 0 {
+				t.Fatalf("every statement should be tracked, stats %+v", s)
+			}
+		})
+	}
+}
+
+// Write skew through GROUP BY: both doctors on call are counted per shift,
+// and each one goes off call because the count was 2.
+func TestWriteSkewThroughGroupBy(t *testing.T) {
+	pool := testPool(t)
+	doctors := table(t, pool, "id int PRIMARY KEY, shift text NOT NULL, on_call bool NOT NULL")
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'night', true), (2, 'night', true)", doctors)); err != nil {
+		t.Fatal(err)
+	}
+	m, col := monitor(t, pool, doctors)
+	count := fmt.Sprintf("SELECT shift, count(*) FROM %s WHERE on_call GROUP BY shift ORDER BY shift", doctors)
+	onCall := func(tx *Tx) int {
+		t.Helper()
+		rows, err := tx.Query(ctx, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for rows.Next() {
+			var shift string
+			if err := rows.Scan(&shift, &n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	a, _ := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("off call"))
+	b, _ := m.Begin(ctx, pool, pgx.TxOptions{}, WithName("off call"))
+	if onCall(a) != 2 || onCall(b) != 2 {
+		t.Fatal("both should see two doctors on call")
+	}
+	off := fmt.Sprintf("UPDATE %s SET on_call = false WHERE id = $1", doctors)
+	if _, err := a.Exec(ctx, off, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Exec(ctx, off, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.WriteSkew {
+		t.Fatalf("want 1 write skew, got %+v", got)
+	}
+	if s := m.Stats(); s.Untracked != 0 {
+		t.Fatalf("every statement should be tracked, stats %+v", s)
+	}
+}

@@ -260,7 +260,8 @@ func TestPoolResultsMatchRawPool(t *testing.T) {
 		{"update no returning", q("UPDATE %s SET owner = owner WHERE id = 2"), nil, true},
 		{"delete nothing", q("DELETE FROM %s WHERE id = 999"), nil, true},
 		{"insert nothing", q("INSERT INTO %s VALUES (1, 'z', 0) ON CONFLICT (id) DO NOTHING RETURNING id"), nil, true},
-		{"group by", q("SELECT owner, sum(balance) FROM %s GROUP BY owner ORDER BY owner"), nil, false},
+		{"group by", q("SELECT owner, sum(balance) FROM %s GROUP BY owner ORDER BY owner"), nil, true},
+		{"group by with limit", q("SELECT owner, sum(balance) FROM %s GROUP BY owner ORDER BY owner LIMIT 5"), nil, false},
 		{"with", q("WITH x AS (SELECT * FROM %s) SELECT id FROM x ORDER BY id"), nil, false},
 		{"subquery", q("SELECT * FROM (SELECT id FROM %s) s ORDER BY id"), nil, false},
 		{"result formats", q("SELECT id, owner FROM %s WHERE id = 1"), []any{pgx.QueryResultFormats{pgx.TextFormatCode, pgx.TextFormatCode}}, false},
@@ -423,7 +424,7 @@ func TestPoolStatementsReachTheSink(t *testing.T) {
 	}
 
 	// Untracked statements are not reported.
-	if _, err := db.Exec(rctx, fmt.Sprintf("SELECT balance, count(*) FROM %s GROUP BY balance", acct)); err != nil {
+	if _, err := db.Exec(rctx, fmt.Sprintf("SELECT balance, count(*) FROM %s GROUP BY balance LIMIT 5", acct)); err != nil {
 		t.Fatal(err)
 	}
 	if got := take(); len(got) != 0 {

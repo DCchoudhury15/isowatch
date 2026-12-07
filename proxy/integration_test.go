@@ -672,3 +672,56 @@ func TestStaleCountThroughProxy(t *testing.T) {
 		})
 	}
 }
+
+// A lost update whose write is inside WITH, and a GROUP BY read, through
+// the proxy in every pgx mode: the app gets its own columns only, and the
+// rows written and read reach the checker.
+func TestWithAndGroupByThroughProxy(t *testing.T) {
+	acct := tableName("px_acct")
+	h := newHarness(t, map[string]string{acct: "id int PRIMARY KEY, owner text NOT NULL, balance int NOT NULL"})
+	read := fmt.Sprintf("SELECT owner, sum(balance) FROM %s WHERE id = $1 GROUP BY owner", acct)
+	write := fmt.Sprintf("WITH u AS (UPDATE %s SET balance = $1 WHERE id = $2 RETURNING id, balance) SELECT id, balance FROM u", acct)
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			h.reset()
+			h.exec(fmt.Sprintf("DELETE FROM %s; INSERT INTO %s VALUES (1, 'ann', 100)", acct, acct))
+			pool := h.pool(mode)
+			ctx := context.Background()
+			c1, _ := pool.Acquire(ctx)
+			defer c1.Release()
+			c2, _ := pool.Acquire(ctx)
+			defer c2.Release()
+			t1, err := c1.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t2, err := c2.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sums [2]int
+			for i, tx := range []pgx.Tx{t1, t2} {
+				var owner string
+				if err := tx.QueryRow(ctx, read, 1).Scan(&owner, &sums[i]); err != nil || owner != "ann" || sums[i] != 100 {
+					t.Fatalf("read %q %d: %v", owner, sums[i], err)
+				}
+			}
+			for i, tx := range []pgx.Tx{t1, t2} {
+				var id, bal int
+				if err := tx.QueryRow(ctx, write, sums[i]+10*(i+1), 1).Scan(&id, &bal); err != nil || id != 1 || bal != sums[i]+10*(i+1) {
+					t.Fatalf("write got %d %d: %v", id, bal, err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			txns, anomalies := h.reported()
+			if len(txns) != 2 || len(txns[0].Writes) != 1 || len(txns[0].Reads) != 1 {
+				t.Fatalf("each transaction should have one read and one write: %+v", txns)
+			}
+			if len(anomalies) != 1 || anomalies[0].Kind != checker.LostUpdate {
+				t.Fatalf("want one lost update, got %+v", anomalies)
+			}
+		})
+	}
+}

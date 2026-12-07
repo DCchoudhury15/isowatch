@@ -178,12 +178,12 @@ func TestCoverageCountsAndGroups(t *testing.T) {
 			return rows.Err()
 		}
 		for _, sql := range []string{
-			"SELECT balance FROM " + acc + " WHERE id = 1",                                  // tracked
-			"UPDATE " + acc + " SET balance = 11 WHERE id = 1",                              // tracked
-			"SELECT owner, sum(balance) FROM " + acc + " WHERE balance > 5 GROUP BY owner",  // untracked
-			"SELECT owner, sum(balance) FROM " + acc + " WHERE balance > 7 GROUP BY owner",  // same, other literal
-			"SELECT owner, sum(balance) FROM " + acc + " WHERE balance > 9  GROUP BY owner", // same, other spacing
-			"WITH x AS (SELECT id FROM " + acc + ") SELECT count(*) FROM x",                 // untracked
+			"SELECT balance FROM " + acc + " WHERE id = 1",                                           // tracked
+			"UPDATE " + acc + " SET balance = 11 WHERE id = 1",                                       // tracked
+			"SELECT owner, sum(balance) FROM " + acc + " WHERE balance > 5 GROUP BY owner LIMIT 10",  // untracked
+			"SELECT owner, sum(balance) FROM " + acc + " WHERE balance > 7 GROUP BY owner LIMIT 10",  // same, other literal
+			"SELECT owner, sum(balance) FROM " + acc + " WHERE balance > 9  GROUP BY owner LIMIT 10", // same, other spacing
+			"WITH x AS (SELECT id FROM " + acc + ") SELECT count(*) FROM x",                          // untracked
 			"SELECT 1", // other
 		} {
 			if err := run(sql); err != nil {
@@ -203,14 +203,14 @@ func TestCoverageCountsAndGroups(t *testing.T) {
 	if want := 2.0 * 100 / 6; c.Percent != want {
 		t.Errorf("percent %.2f, want %.2f", c.Percent, want)
 	}
-	if c.Reasons["GROUP BY or HAVING"] != 3 || c.Reasons["WITH query"] != 1 {
-		t.Errorf("reasons %v, want 3 GROUP BY or HAVING and 1 WITH query", c.Reasons)
+	if c.Reasons["GROUP BY with LIMIT"] != 3 || c.Reasons["WITH query"] != 1 {
+		t.Errorf("reasons %v, want 3 GROUP BY with LIMIT and 1 WITH query", c.Reasons)
 	}
 	if len(c.Top) != 2 {
 		t.Fatalf("top has %d statements, want 2 (the three GROUP BY queries are one): %+v", len(c.Top), c.Top)
 	}
 	top := c.Top[0]
-	if top.Count != 3 || top.Reason != "GROUP BY or HAVING" {
+	if top.Count != 3 || top.Reason != "GROUP BY with LIMIT" {
 		t.Errorf("top statement %+v, want the GROUP BY query 3 times", top)
 	}
 	for _, lit := range []string{"> 5", "> 7", "> 9", "  "} {
@@ -222,9 +222,9 @@ func TestCoverageCountsAndGroups(t *testing.T) {
 	report := m.CoverageReport()
 	for _, want := range []string{
 		"isowatch: tracked 33% of statements on watched tables (2 of 6)",
-		"untracked: 3 GROUP BY or HAVING, 1 WITH query",
+		"untracked: 3 GROUP BY with LIMIT, 1 WITH query",
 		"top untracked statements:",
-		"     3  GROUP BY or HAVING: " + top.SQL,
+		"     3  GROUP BY with LIMIT: " + top.SQL,
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("report is missing %q:\n%s", want, report)

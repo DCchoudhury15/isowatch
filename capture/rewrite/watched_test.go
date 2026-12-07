@@ -15,7 +15,7 @@ func TestWatchedFlag(t *testing.T) {
 	}{
 		{"SELECT balance FROM accounts WHERE id = $1", true, ""},
 		{"UPDATE accounts SET balance = 1 WHERE id = 2", true, ""},
-		{"SELECT owner, sum(balance) FROM accounts GROUP BY owner", true, "GROUP BY or HAVING"},
+		{"SELECT owner, sum(balance) FROM accounts GROUP BY owner LIMIT 5", true, "GROUP BY with LIMIT"},
 		{"WITH x AS (SELECT id FROM accounts) SELECT * FROM x", true, "WITH query"},
 		{"SELECT * FROM (SELECT id FROM accounts) s", true, "watched table only in a subquery or an aliased join"},
 		{"SELECT * FROM users WHERE id IN (SELECT id FROM accounts)", true, "watched table only in a subquery or an aliased join"},

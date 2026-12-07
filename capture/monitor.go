@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -250,7 +251,7 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 		if len(pk) == 0 {
 			return nil, fmt.Errorf("isowatch: table %q has no primary key", name)
 		}
-		t := &rewrite.Table{Schema: schema, Name: rel, PK: pk, Unqualified: unqualified, Columns: cols, RowSecurity: rls}
+		t := &rewrite.Table{Schema: schema, Name: rel, PK: pk, Unqualified: unqualified, Columns: cols, RowSecurity: rls, Qualified: schema + "." + rel}
 		m.tables[t.QualifiedName()] = t
 	}
 	// Tables first: startProtection checks that the protection table is
@@ -323,15 +324,42 @@ func (m *Monitor) Stats() Stats {
 }
 
 // key turns primary key values into the stored key.
-func (m *Monitor) key(vals []string) string {
-	if m.cfg.KeyMode == RawKeys {
-		return strings.Join(vals, "|")
-	}
-	h := sha256.New()
+// keyInput appends "len:value;" for each key value to buf. The length
+// prefix keeps ["a;", "b"] and ["a", ";b"] apart. It is what a hashed key
+// hashes, and names the key in Tx's one-key cache.
+func keyInput(buf []byte, vals [][]byte) []byte {
 	for _, v := range vals {
-		fmt.Fprintf(h, "%d:%s;", len(v), v) // length prefix avoids ambiguity
+		buf = strconv.AppendInt(buf, int64(len(v)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, v...)
+		buf = append(buf, ';')
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	return buf
+}
+
+// keyOf returns the key of primary key values: the first 16 hex digits of
+// the sha256 of in (their keyInput), or with RawKeys the values joined
+// with "|".
+func (m *Monitor) keyOf(vals [][]byte, in []byte) string {
+	if m.cfg.KeyMode == RawKeys {
+		var sb strings.Builder
+		n := len(vals) - 1
+		for _, v := range vals {
+			n += len(v)
+		}
+		sb.Grow(n)
+		for i, v := range vals {
+			if i > 0 {
+				sb.WriteByte('|')
+			}
+			sb.Write(v)
+		}
+		return sb.String()
+	}
+	sum := sha256.Sum256(in)
+	var out [16]byte
+	hex.Encode(out[:], sum[:8])
+	return string(out[:])
 }
 
 func isoName(l pgx.TxIsoLevel) string {
