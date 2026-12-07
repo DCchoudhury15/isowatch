@@ -199,6 +199,15 @@ func run(o options, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
+	// The stats address is bound now, so a port that is taken stops the
+	// proxy at start instead of leaving it running without /stats.
+	var httpLn net.Listener
+	if o.httpAddr != "" {
+		if httpLn, err = net.Listen("tcp", o.httpAddr); err != nil {
+			return fmt.Errorf("-http %s: %w", o.httpAddr, err)
+		}
+	}
 	log.Info("isowatch-proxy started", "version", version, "listen", ln.Addr().String(),
 		"upstream", o.upstream, "tables", strings.Join(mon.Tables(), ","), "sink", o.sink)
 
@@ -216,9 +225,9 @@ func run(o options, log *slog.Logger) error {
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		})
-		srv := &http.Server{Addr: o.httpAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 		go func() {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Error("isowatch-proxy: http server", "err", err)
 			}
 		}()
