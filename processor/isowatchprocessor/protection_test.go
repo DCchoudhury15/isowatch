@@ -95,7 +95,7 @@ func TestProtectionWritesNamesToTheSharedTable(t *testing.T) {
 		cols = append(cols, c)
 	}
 	r.Close()
-	want := []string{"name text NO ", "reason text NO ''::text", "added_at timestamp with time zone NO now()"}
+	want := []string{"name text NO ", "reason text NO ''::text", "added_at timestamp with time zone NO now()", "expires_at timestamp with time zone YES "}
 	if strings.Join(cols, "|") != strings.Join(want, "|") {
 		t.Fatalf("columns = %q, want %q", cols, want)
 	}
@@ -183,6 +183,51 @@ func TestProtectableRules(t *testing.T) {
 	}
 }
 
+// With a duration, a name is protected until an end. A repeat within half
+// the duration does not write again; a later one moves the end. After the
+// end the apps' store no longer lists the name.
+func TestProtectionDuration(t *testing.T) {
+	dsn, pool := testPool(t)
+	ctx := context.Background()
+	table := fmt.Sprintf("iw_protected_%d", rand.Int64())
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+
+	cfg := createDefaultConfig()
+	cfg.Protection = ProtectionConfig{DSN: configopaque.String(dsn), Table: table, Duration: time.Second}
+	p, _, _ := startProcessor(t, nopSettings(), cfg)
+	end := func() time.Time {
+		var e *time.Time
+		if err := pool.QueryRow(ctx, "SELECT expires_at FROM "+table+" WHERE name = 'deposit'").Scan(&e); err != nil || e == nil {
+			return time.Time{}
+		}
+		return *e
+	}
+	start := time.Now()
+	sendRace(t, p, 0, depositRace)
+	eventually(t, "deposit with an end", func() bool { return !end().IsZero() })
+	first := end()
+	if d := first.Sub(start); d < 900*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("end is %v after the anomaly, want about 1s", d)
+	}
+	sendRace(t, p, 1, depositRace)
+	time.Sleep(150 * time.Millisecond)
+	if !end().Equal(first) {
+		t.Fatal("a repeat within half the duration wrote again")
+	}
+	time.Sleep(time.Until(start.Add(600 * time.Millisecond)))
+	sendRace(t, p, 2, depositRace)
+	eventually(t, "a later repeat moves the end", func() bool { return end().After(first) })
+
+	store, err := protection.NewPostgres(pool, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the protection to end", func() bool {
+		names, err := store.List(ctx)
+		return err == nil && len(names) == 0
+	})
+}
+
 // A failed write is not remembered, so the next anomaly tries again. Here
 // the schema does not exist at first.
 func TestProtectionRetriesAfterAFailedWrite(t *testing.T) {
@@ -200,7 +245,8 @@ func TestProtectionRetriesAfterAFailedWrite(t *testing.T) {
 	eventually(t, "the failed write to be forgotten", func() bool {
 		p.prot.mu.Lock()
 		defer p.prot.mu.Unlock()
-		return !p.prot.names["deposit"]
+		_, queued := p.prot.names["deposit"]
+		return !queued
 	})
 	if _, err := pool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
@@ -233,6 +279,14 @@ func TestProtectionConfigIsChecked(t *testing.T) {
 		t.Fatal("table name must be checked")
 	}
 	cfg.Protection.Table = "app.isowatch_protected"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Protection.Duration = -time.Minute
+	if cfg.Validate() == nil {
+		t.Fatal("a negative duration must be refused")
+	}
+	cfg.Protection.Duration = time.Hour
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}

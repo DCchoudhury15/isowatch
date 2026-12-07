@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -34,12 +36,14 @@ import (
 // Implementations must be safe for concurrent use. Add of a name that is
 // already there and Remove of a name that is not there are not errors.
 type Store interface {
-	// Add protects a name. Reason is a short note for people, such as the
-	// anomaly that caused it. It may be empty.
-	Add(ctx context.Context, name, reason string) error
+	// Add protects a name until the given time; a zero time means until
+	// Remove. Adding a name that is already protected keeps the later end,
+	// and no end wins over any end. Reason is a short note for people, such
+	// as the anomaly that caused it. It may be empty.
+	Add(ctx context.Context, name, reason string, until time.Time) error
 	// Remove stops protecting a name.
 	Remove(ctx context.Context, name string) error
-	// List returns every protected name.
+	// List returns every name that is protected now.
 	List(ctx context.Context) ([]string, error)
 }
 
@@ -59,16 +63,30 @@ type DB interface {
 // Postgres is a Store kept in a PostgreSQL table:
 //
 //	CREATE TABLE IF NOT EXISTS isowatch_protected (
-//	  name     text PRIMARY KEY,
-//	  reason   text NOT NULL DEFAULT '',
-//	  added_at timestamptz NOT NULL DEFAULT now()
+//	  name       text PRIMARY KEY,
+//	  reason     text NOT NULL DEFAULT '',
+//	  added_at   timestamptz NOT NULL DEFAULT now(),
+//	  expires_at timestamptz -- NULL: until removed
 //	);
+//
+// A name whose expires_at has passed is not protected. The database's clock
+// decides, so every replica agrees. A table made before expires_at existed
+// gets the column the first time it is used, if the user owns the table.
+// If not, it is used as before: names have no end.
+//
+// The user needs SELECT and INSERT on the table, and UPDATE to protect a
+// name with an end or to make an ended protection endless. Without UPDATE,
+// adding a name without an end still works.
 //
 // The IsoWatch collector can write to the same table, so a name it protects
 // reaches every replica.
 type Postgres struct {
 	db    DB
 	table string
+	// noEnds is set when the table has no expires_at column and this user
+	// may not add it (only the table's owner may). Then every name is
+	// protected without an end, as before ends existed.
+	noEnds atomic.Bool
 }
 
 // tablePart is one part of a table name. Only lower case plain identifiers
@@ -114,9 +132,10 @@ func (p *Postgres) Table() string { return p.table }
 // CreateTableSQL returns the statement that creates the table.
 func CreateTableSQL(table string) string {
 	return `CREATE TABLE IF NOT EXISTS ` + table + ` (
-  name     text PRIMARY KEY,
-  reason   text NOT NULL DEFAULT '',
-  added_at timestamptz NOT NULL DEFAULT now()
+  name       text PRIMARY KEY,
+  reason     text NOT NULL DEFAULT '',
+  added_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz
 )`
 }
 
@@ -130,23 +149,74 @@ func (p *Postgres) CreateTable(ctx context.Context) error {
 	return nil
 }
 
-// Add protects a name. If the table does not exist yet, it is created.
-func (p *Postgres) Add(ctx context.Context, name, reason string) error {
+// Add protects a name until the given time (zero: until Remove). If the
+// table does not exist yet, it is created. A name that is protected already
+// keeps the later end. A name whose protection ended is protected again,
+// with the new reason.
+func (p *Postgres) Add(ctx context.Context, name, reason string, until time.Time) error {
 	if name == "" {
 		return nil
 	}
-	q := `INSERT INTO ` + p.table + ` (name, reason) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`
-	_, err := p.db.Exec(ctx, q, name, reason)
-	if undefinedTable(err) {
-		if err := p.CreateTable(ctx); err != nil {
-			return err
+	var end any // NULL: no end
+	if !until.IsZero() {
+		end = until
+	}
+	upsert := func() error {
+		_, err := p.db.Exec(ctx, `INSERT INTO `+p.table+` AS cur (name, reason, expires_at) VALUES ($1, $2, $3)
+ON CONFLICT (name) DO UPDATE SET
+  reason     = CASE WHEN cur.expires_at <= now() THEN excluded.reason ELSE cur.reason END,
+  added_at   = CASE WHEN cur.expires_at <= now() THEN now() ELSE cur.added_at END,
+  expires_at = CASE
+    WHEN cur.expires_at <= now() THEN excluded.expires_at
+    WHEN cur.expires_at IS NULL OR excluded.expires_at IS NULL THEN NULL
+    ELSE greatest(cur.expires_at, excluded.expires_at) END`, name, reason, end)
+		return err
+	}
+	// The statement of versions before ends: SELECT and INSERT are enough.
+	plain := func() error {
+		_, err := p.db.Exec(ctx, `INSERT INTO `+p.table+` (name, reason) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`, name, reason)
+		return err
+	}
+	var err error
+	if p.noEnds.Load() {
+		if !until.IsZero() {
+			return fmt.Errorf("isowatch: protecting %q with an end: %s has no expires_at column, and only its owner can add it", name, p.table)
 		}
-		_, err = p.db.Exec(ctx, q, name, reason)
+		err = plain()
+	} else {
+		err = upsert()
+		if undefinedTable(err) {
+			if err := p.CreateTable(ctx); err != nil {
+				return err
+			}
+			err = upsert()
+		}
+		if undefinedColumn(err) && p.addEnds(ctx) {
+			err = upsert()
+		}
+		if err != nil && until.IsZero() && (undefinedColumn(err) || denied(err)) {
+			err = plain()
+		}
 	}
 	if err != nil {
+		if !until.IsZero() && (denied(err) || undefinedColumn(err)) {
+			return fmt.Errorf("isowatch: protecting %q with an end needs SELECT, INSERT and UPDATE on %s, and its expires_at column: %w", name, p.table, err)
+		}
 		return fmt.Errorf("isowatch: protecting %q in %s: %w", name, p.table, err)
 	}
 	return nil
+}
+
+// addEnds adds expires_at to a table made before it existed, and reports
+// whether that worked. Only the table's owner may: for anyone else the
+// table is used without ends from then on. Any other failure, like a
+// timeout, is tried again next time.
+func (p *Postgres) addEnds(ctx context.Context) bool {
+	_, err := p.db.Exec(ctx, `ALTER TABLE `+p.table+` ADD COLUMN IF NOT EXISTS expires_at timestamptz`)
+	if denied(err) {
+		p.noEnds.Store(true)
+	}
+	return err == nil
 }
 
 // Remove stops protecting a name.
@@ -158,21 +228,46 @@ func (p *Postgres) Remove(ctx context.Context, name string) error {
 	return nil
 }
 
-// List returns every protected name. A table that does not exist yet means
-// that nothing is protected, so it returns no names and no error.
+// List returns every name that is protected now: without an end, or with
+// an end still ahead by the database's clock. A table that does not exist
+// yet means that nothing is protected, so it returns no names and no error.
 func (p *Postgres) List(ctx context.Context) ([]string, error) {
-	rows, err := p.db.Query(ctx, `SELECT name FROM `+p.table)
+	names, err := p.list(ctx, !p.noEnds.Load())
+	if undefinedColumn(err) {
+		names, err = p.list(ctx, p.addEnds(ctx))
+	}
 	if err == nil {
-		var names []string
-		names, err = pgx.CollectRows(rows, pgx.RowTo[string])
-		if err == nil {
-			return names, nil
-		}
+		return names, nil
 	}
 	if undefinedTable(err) {
 		return nil, nil
 	}
 	return nil, fmt.Errorf("isowatch: reading %s: %w", p.table, err)
+}
+
+// list reads the names; with ends, only those whose end has not passed.
+func (p *Postgres) list(ctx context.Context, ends bool) ([]string, error) {
+	q := `SELECT name FROM ` + p.table
+	if ends {
+		q += ` WHERE expires_at IS NULL OR expires_at > now()`
+	}
+	rows, err := p.db.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// undefinedColumn reports PostgreSQL error 42703 (no such column).
+func undefinedColumn(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42703"
+}
+
+// denied reports PostgreSQL error 42501 (insufficient privilege).
+func denied(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
 }
 
 // undefinedTable reports PostgreSQL error 42P01 (the table does not exist).

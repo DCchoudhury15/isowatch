@@ -43,31 +43,74 @@ import (
 // retried by Do). It returns the names that were not protected before.
 // With a ProtectionStore, the new names are also written to the store.
 func (m *Monitor) Protect(names ...string) (added []string) {
-	return m.protect("", names)
+	return m.protect("", names, time.Time{})
 }
 
-func (m *Monitor) protect(reason string, names []string) (added []string) {
+// pendingAdd is a name waiting to be written to the store.
+type pendingAdd struct {
+	reason string
+	until  time.Time // zero: no end
+}
+
+// later returns the later of two ends, where zero (no end) is the latest.
+func later(a, b time.Time) time.Time {
+	if a.IsZero() || b.IsZero() {
+		return time.Time{}
+	}
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// protect protects names until the given time (zero: no end). A name that
+// is protected already keeps the later end. It returns the names that were
+// not protected before.
+func (m *Monitor) protect(reason string, names []string, until time.Time) (added []string) {
 	p := m.prot
 	if p != nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 	}
+	now := time.Now()
+	queued := false
 	for _, n := range names {
 		if n == "" {
 			continue
 		}
-		if _, existed := m.protected.LoadOrStore(n, struct{}{}); !existed {
-			added = append(added, n)
-			if p != nil {
-				p.adds[n] = reason
-				delete(p.removes, n)
+		end := until
+		if old, ok := m.protected.Load(n); ok && active(old.(time.Time), now) {
+			end = later(old.(time.Time), until)
+			// Already protected at least this long. With an end and a
+			// store, the store still gets the new end: the local end of a
+			// name read from the store is not known, and the store keeps
+			// the later one.
+			if end.Equal(old.(time.Time)) && (p == nil || until.IsZero()) {
+				continue
 			}
+		} else {
+			added = append(added, n)
+		}
+		m.protected.Store(n, end)
+		if p != nil {
+			a := pendingAdd{reason, until}
+			if prev, ok := p.adds[n]; ok {
+				a = pendingAdd{prev.reason, later(prev.until, until)}
+			}
+			p.adds[n] = a
+			delete(p.removes, n)
+			queued = true
 		}
 	}
-	if p != nil && len(added) > 0 {
+	if queued {
 		p.wake()
 	}
 	return added
+}
+
+// active reports whether a protection with this end still holds at now.
+func active(end, now time.Time) bool {
+	return end.IsZero() || now.Before(end)
 }
 
 // Unprotect returns a name to the normal isolation level. With a
@@ -87,17 +130,27 @@ func (m *Monitor) Unprotect(name string) {
 	p.wake()
 }
 
-// IsProtected reports whether a name is protected.
+// IsProtected reports whether a name is protected now.
 func (m *Monitor) IsProtected(name string) bool {
-	_, ok := m.protected.Load(name)
-	return ok
+	end, ok := m.protected.Load(name)
+	if !ok {
+		return false
+	}
+	if e := end.(time.Time); !e.IsZero() && !time.Now().Before(e) {
+		m.protected.CompareAndDelete(name, end)
+		return false
+	}
+	return true
 }
 
-// Protected lists the protected names, sorted.
+// Protected lists the names protected now, sorted.
 func (m *Monitor) Protected() []string {
 	var out []string
-	m.protected.Range(func(k, _ any) bool {
-		out = append(out, k.(string))
+	now := time.Now()
+	m.protected.Range(func(k, end any) bool {
+		if active(end.(time.Time), now) {
+			out = append(out, k.(string))
+		}
 		return true
 	})
 	sort.Strings(out)
@@ -131,7 +184,11 @@ func (m *Monitor) ProtectFrom(a checker.Anomaly) (names []string, complete bool)
 			complete = false
 		}
 	}
-	return m.protect(string(a.Kind)+": "+a.Summary, a.Names()), complete
+	var until time.Time
+	if m.cfg.ProtectFor > 0 {
+		until = time.Now().Add(m.cfg.ProtectFor)
+	}
+	return m.protect(string(a.Kind)+": "+a.Summary, a.Names(), until), complete
 }
 
 func (m *Monitor) maxRetries() int {
@@ -174,9 +231,9 @@ type protector struct {
 	log      *slog.Logger
 
 	mu      sync.Mutex
-	adds    map[string]string   // names to write to the store, with reasons
-	removes map[string]struct{} // names to delete from the store
-	failing bool                // the last round of calls to the store failed
+	adds    map[string]pendingAdd // names to write to the store
+	removes map[string]struct{}   // names to delete from the store
+	failing bool                  // the last round of calls to the store failed
 
 	kick chan struct{}
 	stop chan struct{}
@@ -215,7 +272,7 @@ func (m *Monitor) startProtection(ctx context.Context) error {
 		store:    store,
 		interval: interval,
 		log:      log,
-		adds:     map[string]string{},
+		adds:     map[string]pendingAdd{},
 		removes:  map[string]struct{}{},
 		kick:     make(chan struct{}, 1),
 		stop:     make(chan struct{}),
@@ -300,8 +357,17 @@ func (m *Monitor) syncProtection(ctx context.Context) {
 		}
 		return true
 	})
+	// The store lists only names protected now. A name it lists ends when
+	// the store stops listing it (within ProtectionPoll). A name with a
+	// write of this process still pending keeps the end protect gave it.
 	for n := range want {
-		m.protected.Store(n, struct{}{})
+		if a, pending := p.adds[n]; pending {
+			if _, ok := m.protected.Load(n); !ok {
+				m.protected.Store(n, a.until)
+			}
+		} else {
+			m.protected.Store(n, time.Time{})
+		}
 	}
 	p.mu.Unlock()
 	p.report(writeErr)
@@ -315,13 +381,14 @@ func (m *Monitor) writeProtection(ctx context.Context) error {
 	adds, removes := maps.Clone(p.adds), maps.Clone(p.removes)
 	p.mu.Unlock()
 	var firstErr error
-	for n, reason := range adds {
-		if err := p.store.Add(ctx, n, reason); err != nil {
+	for n, a := range adds {
+		if err := p.store.Add(ctx, n, a.reason, a.until); err != nil {
 			firstErr = errors.Join(firstErr, err)
 			continue
 		}
 		p.mu.Lock()
-		if r, ok := p.adds[n]; ok && r == reason {
+		// Done, unless Protect changed it while the write ran.
+		if r, ok := p.adds[n]; ok && r.reason == a.reason && r.until.Equal(a.until) {
 			delete(p.adds, n)
 		}
 		p.mu.Unlock()

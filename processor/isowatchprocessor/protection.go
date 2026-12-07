@@ -22,12 +22,15 @@ const (
 type protectItem struct {
 	name   string
 	reason string
+	until  time.Time // zero: no end
 }
 
 // protector writes protected transaction names to the shared table, through
 // the same protection.Postgres store the apps read, so both sides agree on
-// the table. Each name is written at most once per process. A failed write
-// is forgotten, so the next anomaly with that name tries again.
+// the table. Without a duration, each name is written at most once per
+// process. With one, a name is written again when an anomaly comes after
+// half the duration, which moves its end later. A failed write is
+// forgotten, so the next anomaly with that name tries again.
 type protector struct {
 	cfg    *pgxpool.Config
 	table  string
@@ -38,7 +41,8 @@ type protector struct {
 	mu     sync.Mutex
 	pool   *pgxpool.Pool
 	store  *protection.Postgres
-	names  map[string]bool // queued or written
+	names  map[string]time.Time // queued or written, and when
+	dur    time.Duration
 	closed bool
 }
 
@@ -53,7 +57,8 @@ func newProtector(cfg ProtectionConfig, logger *zap.Logger, tel *telemetry) (*pr
 		table:  cfg.Table,
 		logger: logger,
 		tel:    tel,
-		names:  map[string]bool{},
+		names:  map[string]time.Time{},
+		dur:    cfg.Duration,
 	}
 	p.w = newWorker(protectionQueue, p.write)
 	return p, nil
@@ -114,15 +119,21 @@ func (p *protector) protect(ctx context.Context, a checker.Anomaly, issueID stri
 		reason += ", trace " + ids[len(ids)-1]
 	}
 	reason += ")"
+	now := time.Now()
+	var until time.Time
+	if p.dur > 0 {
+		until = now.Add(p.dur)
+	}
 	for _, n := range names {
 		p.mu.Lock()
-		if p.names[n] || p.closed {
+		at, done := p.names[n]
+		if p.closed || (done && (p.dur == 0 || now.Sub(at) < p.dur/2)) {
 			p.mu.Unlock()
 			continue
 		}
-		p.names[n] = true
+		p.names[n] = now
 		p.mu.Unlock()
-		if !p.w.offer(protectItem{name: n, reason: reason}) {
+		if !p.w.offer(protectItem{name: n, reason: reason, until: until}) {
 			p.forget(n)
 			p.tel.droppedNotification(ctx, "protection")
 			p.logger.Warn("isowatch protection queue is full, name not written yet", zap.String("name", n))
@@ -143,11 +154,16 @@ func (p *protector) write(ctx context.Context, it protectItem) {
 	store := p.store
 	p.mu.Unlock()
 	// Add creates the table when it does not exist yet. If the apps created
-	// it already, this user only needs INSERT on it.
-	if err := store.Add(ctx, it.name, it.reason); err != nil {
+	// it already, this user needs SELECT and INSERT on it, and UPDATE for a
+	// duration.
+	if err := store.Add(ctx, it.name, it.reason, it.until); err != nil {
 		p.forget(it.name)
 		p.logger.Warn("isowatch could not write a protected name", zap.String("name", it.name), zap.Error(err))
 		return
 	}
-	p.logger.Info("isowatch protected a transaction name", zap.String("name", it.name), zap.String("reason", it.reason))
+	fields := []zap.Field{zap.String("name", it.name), zap.String("reason", it.reason)}
+	if !it.until.IsZero() {
+		fields = append(fields, zap.Time("until", it.until))
+	}
+	p.logger.Info("isowatch protected a transaction name", fields...)
 }

@@ -44,6 +44,7 @@ processors:
     # protection:
     #   dsn: ${env:ISOWATCH_PROTECTION_DSN}
     #   table: isowatch_protected
+    #   duration: 0         # how long a name stays protected after its last anomaly; 0: until deleted
   batch: {}
 
 exporters:

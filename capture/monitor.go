@@ -66,6 +66,12 @@ type Config struct {
 	ProtectionStore protection.Store
 	// ProtectionPoll is how often the store is read. Default: 5s.
 	ProtectionPoll time.Duration
+	// ProtectFor is how long a name stays protected after ProtectFrom
+	// protects it. Then it runs at the normal level again: if the race was
+	// fixed in the meantime, nothing more happens; if not, IsoWatch sees it
+	// again and protects the name again. Names given to Protect have no
+	// end. Default: 0, no end (until Unprotect).
+	ProtectFor time.Duration
 	// WatchAll also watches every plain table with a primary key outside
 	// pg_catalog and information_schema, as it exists when New runs. Tables
 	// without a primary key and partitioned tables are skipped, not an

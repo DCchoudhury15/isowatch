@@ -33,6 +33,7 @@ import (
 //	    protection:
 //	      dsn: postgres://isowatch@db:5432/app
 //	      table: isowatch_protected
+//	      duration: 0         # how long a name stays protected; 0: until removed
 type Config struct {
 	Window        time.Duration `mapstructure:"window"`
 	GroupBy       string        `mapstructure:"group_by"`
@@ -71,6 +72,12 @@ type WebhookConfig struct {
 type ProtectionConfig struct {
 	DSN   configopaque.String `mapstructure:"dsn"`
 	Table string              `mapstructure:"table"`
+	// Duration is how long a name stays protected after the last anomaly
+	// it was in. Then the apps run it at the normal level again, and if the
+	// race is still there, the next anomaly protects it again. 0 means no
+	// end: the name stays until someone deletes it from the table. An end
+	// needs UPDATE on the table, besides SELECT and INSERT.
+	Duration time.Duration `mapstructure:"duration"`
 }
 
 const (
@@ -133,6 +140,9 @@ func (c *Config) Validate() error {
 		// name the same table.
 		if err := protection.ValidTable(c.Protection.Table); err != nil {
 			return fmt.Errorf("protection.table: %w", err)
+		}
+		if c.Protection.Duration < 0 {
+			return errors.New("protection.duration must not be negative")
 		}
 	}
 	return nil

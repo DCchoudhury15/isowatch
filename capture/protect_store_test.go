@@ -50,10 +50,11 @@ func (fakeServer) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 type fakeStore struct {
 	mu       sync.Mutex
 	names    map[string]string
-	err      error         // every call fails
-	writeErr error         // Add and Remove fail, List works
-	block    chan struct{} // if set, Add waits for it to be closed
-	failed   int           // writes that failed
+	ends     map[string]time.Time // zero or missing: no end
+	err      error                // every call fails
+	writeErr error                // Add and Remove fail, List works
+	block    chan struct{}        // if set, Add waits for it to be closed
+	failed   int                  // writes that failed
 }
 
 func newFakeStore(names ...string) *fakeStore {
@@ -70,7 +71,7 @@ func (s *fakeStore) setErr(err error) {
 	s.mu.Unlock()
 }
 
-func (s *fakeStore) Add(ctx context.Context, name, reason string) error {
+func (s *fakeStore) Add(ctx context.Context, name, reason string, until time.Time) error {
 	s.mu.Lock()
 	block := s.block
 	s.mu.Unlock()
@@ -87,9 +88,16 @@ func (s *fakeStore) Add(ctx context.Context, name, reason string) error {
 		s.failed++
 		return err
 	}
-	if _, ok := s.names[name]; !ok {
-		s.names[name] = reason
+	if s.ends == nil {
+		s.ends = map[string]time.Time{}
 	}
+	end, had := s.ends[name]
+	if _, ok := s.names[name]; !ok || (had && !end.IsZero() && !time.Now().Before(end)) {
+		s.names[name] = reason
+		s.ends[name] = until
+		return nil
+	}
+	s.ends[name] = later(end, until)
 	return nil
 }
 
@@ -118,7 +126,9 @@ func (s *fakeStore) List(context.Context) ([]string, error) {
 	}
 	var out []string
 	for n := range s.names {
-		out = append(out, n)
+		if end := s.ends[n]; end.IsZero() || time.Now().Before(end) {
+			out = append(out, n)
+		}
 	}
 	slices.Sort(out)
 	return out, nil
@@ -581,4 +591,121 @@ func mustStore(t *testing.T, pool *pgxpool.Pool, table string) *protection.Postg
 		t.Fatal(err)
 	}
 	return s
+}
+
+// ProtectFor ends a protection that ProtectFrom made. Names given to Protect
+// have no end. A name is protected again when the anomaly comes back.
+func TestProtectForEnds(t *testing.T) {
+	m, err := New(context.Background(), fakeServer{}, Config{Tables: []string{"accounts"},
+		Sink: SinkFunc(func(context.Context, *history.Txn) {}), ProtectFor: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	a := checker.Anomaly{Kind: checker.LostUpdate, Summary: "Lost update on public.accounts(1)",
+		Txns: []*history.Txn{{ID: "1", Name: "deposit"}, {ID: "2", Name: "deposit"}}}
+	m.Protect("withdraw")
+	if names, _ := m.ProtectFrom(a); !slices.Equal(names, []string{"deposit"}) {
+		t.Fatalf("ProtectFrom = %v", names)
+	}
+	if !m.IsProtected("deposit") || !slices.Equal(m.Protected(), []string{"deposit", "withdraw"}) {
+		t.Fatalf("protected = %v", m.Protected())
+	}
+	time.Sleep(400 * time.Millisecond)
+	// Protected first: IsProtected also deletes an ended name.
+	if got := m.Protected(); !slices.Equal(got, []string{"withdraw"}) {
+		t.Fatalf("after the end, protected = %v; want only withdraw", got)
+	}
+	if m.IsProtected("deposit") {
+		t.Fatal("deposit is still protected after its end")
+	}
+	if names, _ := m.ProtectFrom(a); !slices.Equal(names, []string{"deposit"}) {
+		t.Fatalf("the anomaly came back, ProtectFrom = %v", names)
+	}
+}
+
+// With a store, the end is written with the name, so every replica stops
+// protecting it, also one that did not set ProtectFor.
+func TestProtectForReachesReplicas(t *testing.T) {
+	store := newFakeStore()
+	cfg := Config{Tables: []string{"accounts"}, Sink: SinkFunc(func(context.Context, *history.Txn) {}),
+		ProtectionStore: store, ProtectionPoll: 50 * time.Millisecond}
+	replica := func(protectFor time.Duration) *Monitor {
+		c := cfg
+		c.ProtectFor = protectFor
+		m, err := New(context.Background(), fakeServer{}, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Close)
+		return m
+	}
+	r1, r2 := replica(time.Second), replica(0)
+	a := checker.Anomaly{Kind: checker.LostUpdate, Summary: "Lost update on public.accounts(1)",
+		Txns: []*history.Txn{{ID: "1", Name: "deposit"}, {ID: "2", Name: "deposit"}}}
+	r1.ProtectFrom(a)
+	eventually(t, 2*time.Second, "the other replica protects deposit", func() bool { return r2.IsProtected("deposit") })
+	store.mu.Lock()
+	end := store.ends["deposit"]
+	store.mu.Unlock()
+	if end.IsZero() || time.Until(end) > time.Second {
+		t.Fatalf("the store got end %v, want about a second from now", end)
+	}
+	eventually(t, 3*time.Second, "both replicas stop at the end", func() bool {
+		return !r1.IsProtected("deposit") && !r2.IsProtected("deposit")
+	})
+}
+
+// An anomaly seen again while its names are protected for a time moves the
+// end in the store later, even after the local end was replaced by the
+// store's list (which carries no ends).
+func TestProtectForRepeatMovesTheEnd(t *testing.T) {
+	store := newFakeStore()
+	m, err := New(context.Background(), fakeServer{}, Config{Tables: []string{"accounts"},
+		Sink: SinkFunc(func(context.Context, *history.Txn) {}), ProtectionStore: store,
+		ProtectionPoll: 20 * time.Millisecond, ProtectFor: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	a := checker.Anomaly{Kind: checker.LostUpdate, Summary: "Lost update on public.accounts(1)",
+		Txns: []*history.Txn{{ID: "1", Name: "deposit"}, {ID: "2", Name: "deposit"}}}
+	end := func() time.Time {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.ends["deposit"]
+	}
+	m.ProtectFrom(a)
+	eventually(t, 2*time.Second, "the store gets an end", func() bool { return !end().IsZero() })
+	first := end()
+	time.Sleep(100 * time.Millisecond) // a few polls: the local end now comes from the list
+	m.ProtectFrom(a)
+	eventually(t, 2*time.Second, "the end moves later", func() bool { return end().After(first) })
+}
+
+// A pending Protect without an end is not shortened by a ProtectFrom with
+// an end that comes before the write reaches the store.
+func TestPendingProtectKeepsNoEnd(t *testing.T) {
+	store := newFakeStore()
+	store.writeErr = errors.New("store down")
+	m, err := New(context.Background(), fakeServer{}, Config{Tables: []string{"accounts"},
+		Sink: SinkFunc(func(context.Context, *history.Txn) {}), ProtectionStore: store,
+		ProtectionPoll: 20 * time.Millisecond, ProtectFor: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	m.Protect("deposit")
+	m.ProtectFrom(checker.Anomaly{Kind: checker.LostUpdate, Summary: "Lost update on public.accounts(1)",
+		Txns: []*history.Txn{{ID: "1", Name: "deposit"}, {ID: "2", Name: "deposit"}}})
+	store.mu.Lock()
+	store.writeErr = nil
+	store.mu.Unlock()
+	eventually(t, 2*time.Second, "the store gets deposit", func() bool { _, ok := store.has("deposit"); return ok })
+	store.mu.Lock()
+	e := store.ends["deposit"]
+	store.mu.Unlock()
+	if !e.IsZero() {
+		t.Fatalf("deposit got the end %v; Protect asked for none", e)
+	}
 }
