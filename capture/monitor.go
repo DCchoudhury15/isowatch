@@ -289,7 +289,7 @@ func (m *Monitor) Lookup(schema, name string) (*rewrite.Table, bool) {
 const planCacheSize = 2048
 
 func (m *Monitor) plan(sql string) *rewrite.Plan {
-	return m.plans.Get(sql, func() *rewrite.Plan { return rewrite.MakeWith(sql, m, m.RewriteOptions()) })
+	return m.plans.Plan(sql, func(sql string) *rewrite.Plan { return rewrite.MakeWith(sql, m, m.RewriteOptions()) })
 }
 
 // RewriteOptions are the options the Monitor plans statements with. An

@@ -85,7 +85,7 @@ func (c *conn) qualifiedPlan(sql string) *rewrite.Plan {
 	if c.qplans == nil {
 		c.qplans = rewrite.NewCache(256)
 	}
-	return c.qplans.Get(sql, func() *rewrite.Plan {
+	return c.qplans.Plan(sql, func(sql string) *rewrite.Plan {
 		m := c.p.cfg.Monitor
 		return rewrite.MakeWith(sql, qualifiedCatalog{m}, m.RewriteOptions())
 	})

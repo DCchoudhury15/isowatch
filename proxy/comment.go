@@ -5,9 +5,10 @@ import (
 	"net/url"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/DCchoudhury15/isowatch/capture/rewrite"
 )
 
 // splitComments removes SQL comments and returns the SQL without them plus
@@ -15,38 +16,14 @@ import (
 // what PostgreSQL itself treats a comment as. Removing comments lets
 // statements that only differ in their sqlcommenter tags share one plan.
 //
-// It uses PostgreSQL's own scanner, so "/*" inside a string literal or a
-// quoted name is not mistaken for a comment. If the SQL cannot be scanned,
-// it is returned unchanged.
+// It reads string literals, quoted names and dollar quotes the way
+// PostgreSQL does, so "/*" inside them is not mistaken for a comment. If
+// the SQL cannot be read, it is returned unchanged.
 func splitComments(sql string) (string, []string) {
 	if !strings.Contains(sql, "/*") && !strings.Contains(sql, "--") {
 		return sql, nil
 	}
-	res, err := pg_query.Scan(sql)
-	if err != nil {
-		return sql, nil
-	}
-	var b strings.Builder
-	var comments []string
-	last := 0
-	for _, tok := range res.Tokens {
-		if tok.Token != pg_query.Token_C_COMMENT && tok.Token != pg_query.Token_SQL_COMMENT {
-			continue
-		}
-		start, end := int(tok.Start), int(tok.End)
-		if start < last || end > len(sql) || start > end {
-			return sql, nil
-		}
-		b.WriteString(sql[last:start])
-		b.WriteByte(' ')
-		comments = append(comments, sql[start:end])
-		last = end
-	}
-	if comments == nil {
-		return sql, nil
-	}
-	b.WriteString(sql[last:])
-	return b.String(), comments
+	return rewrite.SplitComments(sql)
 }
 
 // withComments puts the comments back at the end of a rewritten statement,
