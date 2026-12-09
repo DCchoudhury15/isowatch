@@ -139,6 +139,23 @@ So about 20 to 55 microseconds per transaction here. Most of that is the extra c
 
 How: keys are hashed straight from the bytes PostgreSQL sent, a read and an update of the same row hash the key once, the first statements of a transaction are looked up in a small list instead of a map, `Scan` reuses its buffer, and lists of rows are read by a small parser that falls back to `encoding/json` for anything it does not expect. The keys are the same as before (`TestKeysAreUnchanged`), and the parser gives what `encoding/json` gives (`TestRowListMatchesJSON`). Against the database this is lost in the time of the round trips: the benchmark above stays within its run to run noise.
 
+**Statements with values written into the SQL** (`go test -bench PlanWithConstants ./capture/rewrite/`). Drivers that use the simple query protocol or interpolate values themselves send a new SQL text for almost every statement, like `UPDATE accounts SET balance = 17 WHERE id = 42`. A cache by text never finds those, and planning one (parse, rewrite, write the SQL back) takes about 48 microseconds. Now statements that differ only in their constants share one plan of their shape (`UPDATE accounts SET balance = $1 WHERE id = $2`), with each statement's own constants put back:
+
+| Case | Before | After |
+|---|---|---|
+| Planning a statement with new values | 47.7 microseconds, 163 allocations | 0.95 microseconds, 8 allocations |
+| Cutting out a sqlcommenter comment (proxy) | 5.4 microseconds, 29 allocations | 0.4 microseconds, 3 allocations |
+
+Through the proxy (`go test -bench ReadUpdate ./proxy/`), one transaction that reads a row and updates it, the table watched, old and new code alternating, median of 5 runs:
+
+| pgx mode | Before | After |
+|---|---|---|
+| Simple protocol, one client | 1,193 microseconds | 693 microseconds |
+| Simple protocol, 24 clients, per transaction | 77.3 microseconds | 59.5 microseconds |
+| Prepared statements (the default), one client | 663 microseconds | 650 microseconds (no change: these never missed the cache) |
+
+Why the shared plan is the right plan: the planner treats a constant and a parameter the same way and never reads a constant's value, except a `LIMIT`. Constants after `LIMIT`, `OFFSET` and `FETCH`, typed values like `DATE '2024-01-01'`, type sizes like `numeric(10, 2)` and `ORDER BY 1` stay part of the shape. A shape is shared only when it is seen a second time, and only after a check: its plan, filled in with the first statement's constants, must have the same fields as the plan made for that statement, and SQL that PostgreSQL's parser reads as the same tree. Plans with reads by condition are never shared, because their condition ids include the constants. `TestSharedPlansMatch` compares the shared plan with a full plan for every statement of two test sets, `FuzzSharedPlan` did the same for about 5 million generated statements, and 12 of 12 deliberate bugs in this code were caught by the tests.
+
 ## 7. SQL rewriting is checked on a real server
 
 `TestRewrittenSQLRunsOnPostgres` sends every rewritten statement (selects with aliases, joins, `USING`, `FOR UPDATE`, `ORDER BY`, composite keys, updates with `FROM`, deletes, inserts, upserts, `ON CONFLICT DO NOTHING`) to PostgreSQL 18 and checks that it runs.

@@ -13,6 +13,20 @@ collector image are released together with the same version. See
 
 ## [Unreleased]
 
+### Changed
+
+- Faster planning of statements with values written into the SQL (the simple
+  query protocol, drivers that interpolate values, SQL built with `Sprintf`).
+  Statements that differ only in their constants share one plan of their
+  shape, from the second time the shape is seen and only after it is checked
+  against a full plan. Planning such a statement takes about 1 microsecond
+  instead of 48. Through the proxy in pgx simple protocol mode, a read and
+  update transaction went from 1,193 to 693 microseconds with one client.
+- Proxy: sqlcommenter comments are cut out with IsoWatch's own SQL reader
+  instead of PostgreSQL's scanner: 0.4 instead of 5.4 microseconds per
+  statement. It is checked against PostgreSQL's scanner by a fuzz test.
+- `rewrite.Cache.Plan` and `rewrite.SplitComments` are new.
+
 ### Added
 
 #### Library (`github.com/DCchoudhury15/isowatch`)

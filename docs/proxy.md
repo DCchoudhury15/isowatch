@@ -106,7 +106,9 @@ Without comments, everything still works. Transactions just have no name and no 
 
 The proxy follows the IsoWatch rule: when it is not sure, it forwards the message unchanged and does not track it. It removes a column only when the column is one of its own (named `__isowatch_N`) at the end of a row description. If a reply from PostgreSQL ever does not match what the proxy expects, it closes that connection rather than send your app wrong data, logs an error, and counts it in `/stats` as `Desyncs` (it should stay 0). The tests run every scenario above in all five pgx query modes, compare every byte of every reply with a direct connection, and fail if any connection was closed this way.
 
-It adds one network hop and some parsing. Rewritten statements are cached by their SQL text.
+It adds one network hop and some parsing. Rewritten statements are cached by their SQL text. Statements that differ only in their values, like `UPDATE accounts SET balance = 17 WHERE id = 42` sent by a driver that writes values into the SQL, share one plan from the second time their shape is seen (see [results, section 6](results.md#6-speed)).
+
+On one laptop, against PostgreSQL 18 in Docker, a transaction that reads one row and updates it took 450 microseconds direct and about 650 through the proxy. A bare TCP forwarder in the same place also took about 650, so that cost is the extra hop, not IsoWatch. Measure it in your own setup: over a real network the hop is a smaller share.
 
 ## Check that it works
 
