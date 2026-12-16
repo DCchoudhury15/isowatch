@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	pg_query "github.com/pganalyze/pg_query_go/v6"
 )
 
 // TestRewrittenSQLRunsOnPostgres executes every rewritten statement from
@@ -445,4 +446,141 @@ func TestNotExistsOnPostgres(t *testing.T) {
 	if _, list, ok := run(3, 5, 8, 9); !ok || list != "[]" {
 		t.Fatalf("a row that does not match the condition: ok %v, list %s", ok, list)
 	}
+}
+
+// Every kind of condition a check may have is evaluated on new rows by a
+// real server exactly as a SELECT with it would: the INSERT never fails
+// because of it, and lists a new row only when the condition holds for it.
+func TestChecksRunOnPostgres(t *testing.T) {
+	dsn := os.Getenv("ISOWATCH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ISOWATCH_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `CREATE TABLE iw_chk (id int PRIMARY KEY, room int, day int, who text, email text, active bool, note text)`); err != nil {
+		t.Fatal(err)
+	}
+	c := fakeCatalog{"public.iw_chk": {Schema: "public", Name: "iw_chk", PK: []string{"id"}, Unqualified: true,
+		Columns: []string{"id", "room", "day", "who", "email", "active", "note"}}}
+	ins := Make(`INSERT INTO iw_chk (id, room, day, who, email, active, note) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`, c)
+	rows := [][]any{
+		{5, 7, "alice", "a@x.com", true, nil},
+		{6, 12, "Bob ", "B@Y.org", false, "n"},
+		{nil, nil, nil, nil, nil, nil},
+	}
+	cases := []struct {
+		cond string
+		args []any
+	}{
+		{"room = $1 AND day = $2", []any{5, 7}},
+		{"room = $1 OR day = $2", []any{6, 7}},
+		{"NOT (room = $1)", []any{5}},
+		{"lower(email) = lower($1)", []any{"A@X.COM"}},
+		{"upper(btrim(who)) = $1", []any{"BOB"}},
+		{"room IN ($1, $2, 3)", []any{1, 5}},
+		{"room NOT IN ($1, 2)", []any{5}},
+		{"room = ANY($1)", []any{[]int32{6, 9}}},
+		{"room <> ALL($1)", []any{[]int32{6}}},
+		{"room = ANY(ARRAY[$1, 4])", []any{5}},
+		{"day BETWEEN $1 AND $2", []any{1, 10}},
+		{"day NOT BETWEEN $1 AND $2", []any{1, 10}},
+		{"note IS NULL", nil},
+		{"note IS NOT NULL AND room > $1", []any{1}},
+		{"active", nil},
+		{"active IS NOT TRUE", nil},
+		{"room IS DISTINCT FROM $1", []any{5}},
+		{"room IS NOT DISTINCT FROM $1", []any{nil}},
+		{"length(who) > $1", []any{4}},
+		{"room = $1::int", []any{5}},
+		{"room < day", nil},
+		{"room = 5 AND who = 'alice'", nil},
+		{"$1 = room", []any{6}},
+	}
+	id := 0
+	for _, tc := range cases {
+		pr, ok := CheckOf("SELECT id FROM iw_chk WHERE "+tc.cond, c)
+		if !ok {
+			t.Errorf("%s: not a check", tc.cond)
+			continue
+		}
+		cp, ok := WithChecks(ins, []string{pr.Text}, 7)
+		if !ok {
+			t.Errorf("%s: no checks added to the INSERT", tc.cond)
+			continue
+		}
+		extra := make([]any, len(pr.Params))
+		for i, n := range pr.Params {
+			extra[i] = tc.args[n-1]
+		}
+		for _, r := range rows {
+			id++
+			args := append(append([]any{id}, r...), extra...)
+			var list string
+			var got int
+			if err := tx.QueryRow(ctx, cp.SQL, args...).Scan(&got, nil, nil, nil, nil, &list, nil); err != nil {
+				t.Fatalf("%s: %v\n%s", tc.cond, err, cp.SQL)
+			}
+			var holds bool
+			q := fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM iw_chk WHERE id = %d AND (%s))", id, tc.cond)
+			if err := tx.QueryRow(ctx, q, tc.args...).Scan(&holds); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+			if got != id || (list != "[]") != holds {
+				t.Errorf("%s on row %v: id %d, list %s, condition holds %v", tc.cond, r, got, list, holds)
+			}
+		}
+	}
+}
+
+// Why LIKE is not in the grammar of checks: a pattern that ends with the
+// escape character is only an error once it meets a row, and only some
+// rows ('ab' fails, 'a' does not). The check found no rows and ran fine;
+// the same condition on the new row would make the app's INSERT fail.
+func TestLikeFailsOnlyOnARow(t *testing.T) {
+	dsn := os.Getenv("ISOWATCH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ISOWATCH_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `CREATE TABLE iw_like (id int PRIMARY KEY, who text)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT id FROM iw_like WHERE who LIKE $1`, `a\`); err != nil {
+		t.Fatalf("the check on no rows: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO iw_like VALUES (1, 'ab') RETURNING (new.who LIKE $1)`, `a\`); err == nil {
+		t.Fatal("LIKE with this pattern did not fail on a row; the grammar could allow it")
+	}
+	if safeCond(mustWhere(t, `who LIKE $1`)) {
+		t.Fatal("LIKE is accepted")
+	}
+}
+
+func mustWhere(t *testing.T, cond string) *pg_query.Node {
+	t.Helper()
+	tree, err := pg_query.Parse("SELECT 1 FROM x WHERE " + cond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tree.Stmts[0].Stmt.GetSelectStmt().WhereClause
 }

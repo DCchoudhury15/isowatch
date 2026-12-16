@@ -136,6 +136,9 @@ type Monitor struct {
 	readsCut   atomic.Int64
 
 	plans *rewrite.Cache
+	// Conditions of SELECTs and INSERTs with checks added (see check.go).
+	checkOfs   smallCache[[]rewrite.Pred]
+	checkPlans smallCache[*rewrite.Plan]
 
 	committed, tracked, untracked, retried atomic.Int64
 	reasonMu                               sync.Mutex
@@ -229,6 +232,8 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 		source:     cfg.Source,
 		maxReads:   cfg.MaxReads,
 		plans:      rewrite.NewCache(planCacheSize),
+		checkOfs:   smallCache[[]rewrite.Pred]{size: planCacheSize},
+		checkPlans: smallCache[*rewrite.Plan]{size: planCacheSize / 4},
 		reasons:    map[string]int64{},
 	}
 	if m.maxReads == 0 {

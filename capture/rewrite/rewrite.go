@@ -132,6 +132,14 @@ type Plan struct {
 	// WriteLists are the rows written by INSERT, UPDATE or DELETE inside
 	// WITH (see lists.go).
 	WriteLists []WriteList
+	// Insert is true for an INSERT.
+	Insert bool
+	// MayCheck is true for a SELECT of one table that a later INSERT can
+	// check (see CheckOf).
+	MayCheck bool
+	// Checks are the conditions of earlier reads that WithChecks added to
+	// an INSERT (see check.go).
+	Checks []Check
 }
 
 // Generic reasons that Make replaces with a more precise one when the
@@ -237,6 +245,7 @@ func makeFromTree(sql string, tree *pg_query.ParseResult, cat Catalog, o Options
 		wc := withCatalog(i.WithClause, cat)
 		p = planWrite(i.Relation, &i.ReturningList, nil, wc)
 		if p.Kind == Write {
+			p.Insert = true
 			addNotExists(p, i, wc)
 			writesInWith(p, i.WithClause, tree, wc, &i.ReturningList)
 		}
@@ -425,6 +434,9 @@ func planSelect(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 	}
 
 	p := &Plan{Kind: Read}
+	if len(rvs) == 1 {
+		_, _, p.MayCheck = checkShape(s, cat)
+	}
 	for _, rv := range rvs {
 		tbl, _ := lookup(rv, cat)
 		ref := refName(rv)

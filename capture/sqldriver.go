@@ -347,8 +347,8 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 		}
 		return res, err
 	}
-	rows, err := c.track(ctx, query, p, args, func() (driver.Rows, error) {
-		return q.QueryContext(ctx, p.SQL, args)
+	rows, err := c.track(ctx, query, p, args, func(sql string, args []driver.NamedValue) (driver.Rows, error) {
+		return q.QueryContext(ctx, sql, args)
 	})
 	if err != nil {
 		return nil, err
@@ -372,14 +372,39 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 		}
 		return &afterRows{Rows: rows, done: func() { c.after(p) }}, nil
 	}
-	return c.track(ctx, query, p, args, func() (driver.Rows, error) {
-		return q.QueryContext(ctx, p.SQL, args)
+	return c.track(ctx, query, p, args, func(sql string, args []driver.NamedValue) (driver.Rows, error) {
+		return q.QueryContext(ctx, sql, args)
 	})
 }
 
-// track runs a rewritten statement and returns rows that record it.
-func (c *sqlConn) track(ctx context.Context, original string, p *rewrite.Plan, args []driver.NamedValue, run func() (driver.Rows, error)) (*sqlRows, error) {
+// track runs a rewritten statement and returns rows that record it. run
+// sends SQL with arguments. An INSERT after reads of its table is sent
+// with their conditions added (see check.go).
+func (c *sqlConn) track(ctx context.Context, original string, p *rewrite.Plan, args []driver.NamedValue, run func(string, []driver.NamedValue) (driver.Rows, error)) (*sqlRows, error) {
 	rec, auto := c.recorder(ctx)
+	sql, all := p.SQL, args
+	if p.Insert && rec.t.nchecks > 0 {
+		if cp, extra := rec.t.checksFor(p, len(args)); cp != p {
+			p, sql = cp, cp.SQL
+			all = make([]driver.NamedValue, len(args), len(args)+len(extra))
+			copy(all, args)
+			for i, v := range extra {
+				all = append(all, driver.NamedValue{Ordinal: len(args) + i + 1, Value: v})
+			}
+		}
+	}
+	return c.record(ctx, rec, auto, original, p, args, func() (driver.Rows, error) { return run(sql, all) })
+}
+
+// trackPrepared runs a prepared statement, whose SQL cannot change: an
+// INSERT is run without checks.
+func (c *sqlConn) trackPrepared(ctx context.Context, original string, p *rewrite.Plan, args []driver.NamedValue, run func() (driver.Rows, error)) (*sqlRows, error) {
+	rec, auto := c.recorder(ctx)
+	rec.t.run = nil
+	return c.record(ctx, rec, auto, original, p, args, run)
+}
+
+func (c *sqlConn) record(ctx context.Context, rec *Recorder, auto bool, original string, p *rewrite.Plan, args []driver.NamedValue, run func() (driver.Rows, error)) (*sqlRows, error) {
 	inner, err := run()
 	if err != nil {
 		return nil, err
@@ -389,6 +414,11 @@ func (c *sqlConn) track(ctx context.Context, original string, p *rewrite.Plan, a
 		s = rec.statement(original, p, namedArgs(args))
 	} else {
 		s = rec.Statement(original, p)
+	}
+	if !auto && noteable(p) {
+		if vals, ok := sqlArgs(args); ok {
+			rec.t.noteRead(original, p, vals, s.n, s.q)
+		}
 	}
 	return &sqlRows{inner: inner, rec: rec, plan: p, s: s, auto: auto, ctx: ctx}, nil
 }
@@ -504,7 +534,7 @@ func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		}
 		return res, err
 	}
-	rows, err := s.c.track(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
+	rows, err := s.c.trackPrepared(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
 		return stmtQuery(ctx, s.inner, args)
 	})
 	if err != nil {
@@ -532,7 +562,7 @@ func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 		}
 		return &sqlRows{inner: rows, plan: s.plan}, nil
 	}
-	return s.c.track(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
+	return s.c.trackPrepared(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
 		return stmtQuery(ctx, s.inner, args)
 	})
 }

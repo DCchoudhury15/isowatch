@@ -37,9 +37,9 @@ const (
 	WW EdgeKind = "ww"
 	WR EdgeKind = "wr"
 	RW EdgeKind = "rw"
-	// PRW: A read rows chosen by a condition (for example a count) and
-	// could not see a row B was writing that matches it. Edge.Version is
-	// the row A missed. See pred.go.
+	// PRW: A read rows chosen by a condition (for example a count, or a
+	// check that finds nothing) and could not see a row B was writing that
+	// matches it. Edge.Version is the row A missed. See pred.go.
 	PRW EdgeKind = "rw-pred"
 )
 

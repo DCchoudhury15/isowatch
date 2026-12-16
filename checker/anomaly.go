@@ -469,8 +469,26 @@ func phantomFix(a Anomaly, h hint) string {
 	if len(reads) > 0 {
 		what = "The read " + quoteList(reads)
 	}
-	return what + " cannot see or lock rows that other transactions are adding at the same time, and FOR UPDATE does not change that. " + lock +
-		" Or keep the stored value with a relative update (for example SET n = n + 1) instead of counting again. Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001."
+	what += " cannot see or lock rows that other transactions are adding at the same time, and FOR UPDATE does not change that. "
+	const serial = " Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001."
+	if onlyAdded(a) {
+		// Each one checked, then added a row the other's check missed: a
+		// double booking. Nothing was overwritten.
+		return what + "If only one such row may exist, a unique index (or an exclusion constraint) over the columns the check looks at makes PostgreSQL refuse the second one. " +
+			lock + serial
+	}
+	return what + lock + " Or keep the stored value with a relative update (for example SET n = n + 1) instead of counting again." + serial
+}
+
+// onlyAdded reports whether every edge of a cycle is a read by condition
+// that missed a row another transaction added.
+func onlyAdded(a Anomaly) bool {
+	for _, e := range a.Edges {
+		if e.Kind != PRW {
+			return false
+		}
+	}
+	return len(a.Edges) > 0
 }
 
 // missedTable returns the table of the first row a read by condition
@@ -492,7 +510,7 @@ func phantomSummary(a Anomaly) string {
 		}
 		reader, writer := a.Txns[i], a.Txns[(i+1)%len(a.Txns)]
 		missed := fmt.Sprintf("%s(%s)", e.Version.Table, e.Version.Key)
-		s := fmt.Sprintf("%s read rows of %s chosen by a condition (for example a count) but could not see %s, which %s was writing at the same time", label(reader), e.Version.Table, missed, label(writer))
+		s := fmt.Sprintf("%s read rows of %s chosen by a condition (for example a count, or a check that finds nothing) but could not see %s, which %s was writing at the same time", label(reader), e.Version.Table, missed, label(writer))
 		// The usual case: the reader then overwrote a row the writer had
 		// changed, with a value computed from its stale read.
 		for _, o := range a.Edges {

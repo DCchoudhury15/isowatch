@@ -46,8 +46,11 @@ type Tx struct {
 	rl       rowList     // parsed lists of rows, reused
 	sps      []savepoint
 	done     bool
-	cut      bool // reads past Config.MaxReads were not recorded
-	predStmt int  // 1 + the last statement whose reads by condition were recorded
+	cut      bool        // reads past Config.MaxReads were not recorded
+	predStmt int         // 1 + the last statement whose reads by condition were recorded
+	checks   []checkRead // the last reads an INSERT may check, see check.go
+	nchecks  int         // reads noted so far
+	run      *checkRun   // the INSERT being run with checks, if any
 }
 
 // Option changes how one transaction is started.
@@ -189,12 +192,36 @@ func (t *Tx) after(p *rewrite.Plan) {
 			if t.sps[i].name == p.Name {
 				t.txn.Writes = t.txn.Writes[:t.sps[i].writes]
 				t.sps = t.sps[:i+1]
+				t.forgetUndoneOwn()
 				break
 			}
 		}
 	}
 	if p.SetsIsolation {
 		t.txn.Isolation = "" // no longer sure, so never call anything "unexpected"
+	}
+}
+
+// forgetUndoneOwn removes, from the rows that reads by condition list as
+// the transaction's own, the versions a rollback to a savepoint undid. No
+// other transaction could ever see them, so no read missed them.
+func (t *Tx) forgetUndoneOwn() {
+	for i := range t.txn.Preds {
+		own := t.txn.Preds[i].Own
+		if len(own) == 0 {
+			continue
+		}
+		kept := own[:0]
+		for _, o := range own {
+			for _, w := range t.txn.Writes {
+				if w.NewXmin == o.Xmin && w.NewKey == o.Key && w.Table == o.Table {
+					kept = append(kept, o)
+					break
+				}
+			}
+		}
+		clear(own[len(kept):])
+		t.txn.Preds[i].Own = kept
 	}
 }
 
@@ -302,6 +329,14 @@ func (t *Tx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, erro
 }
 
 func (t *Tx) query(ctx context.Context, original, run string, args []any, p *rewrite.Plan) (pgx.Rows, error) {
+	if p.Insert && t.nchecks > 0 {
+		// An INSERT after reads of its table: check their conditions on
+		// the new rows (see check.go).
+		if cp, extra := t.checksFor(p, len(params(args))); cp != p {
+			run, p = cp.SQL, cp
+			args = append(args[:len(args):len(args)], extra...)
+		}
+	}
 	inner, err := t.tx.Query(ctx, run, args...)
 	if err != nil {
 		return nil, err
@@ -311,6 +346,7 @@ func (t *Tx) query(ctx context.Context, original, run string, args []any, p *rew
 	if p.Snap > 0 {
 		r.pids = predIDs(p, goArgs(params(args)))
 	}
+	t.noteRead(original, p, params(args), r.stmt, r.q)
 	t.stmt++
 	return r, nil
 }
@@ -395,6 +431,9 @@ func (t *Tx) record(p *rewrite.Plan, stmt, q int, hidden [][]byte, ids []string)
 			t.addWrite(g.Table, hidden[pos:pos+n], hidden[pos+n:pos+2*n], stmt, q)
 			pos += 2 * n
 		}
+	}
+	if len(p.Checks) > 0 {
+		t.recordChecks(p, hidden)
 	}
 }
 

@@ -537,6 +537,7 @@ func samePlan(a, b *Plan) bool {
 	if a.Kind != b.Kind || a.Hidden != b.Hidden || a.Name != b.Name || a.Reason != b.Reason ||
 		a.SetsIsolation != b.SetsIsolation || a.Watched != b.Watched || a.Snap != b.Snap ||
 		a.Normalized != b.Normalized || len(a.Preds) > 0 || len(b.Preds) > 0 ||
+		a.Insert != b.Insert || a.MayCheck != b.MayCheck || len(a.Checks) > 0 || len(b.Checks) > 0 ||
 		len(a.Groups) != len(b.Groups) || len(a.WriteLists) != len(b.WriteLists) {
 		return false
 	}

@@ -28,33 +28,35 @@ func predIDs(p *rewrite.Plan, arg func(n int) ([]byte, bool)) []string {
 	}
 	ids := make([]string, len(p.Preds))
 	for i, pr := range p.Preds {
-		if pr.Text == "" {
-			continue
-		}
-		h := sha256.New()
-		h.Write([]byte(pr.Text))
-		ok := true
-		for _, n := range pr.Params {
-			v, known := arg(n)
-			if !known {
-				ok = false
-				break
-			}
-			// A marker and the length keep NULL, "" and the boundaries
-			// between values apart.
-			var head [9]byte
-			if v != nil {
-				head[0] = 1
-				binary.BigEndian.PutUint64(head[1:], uint64(len(v)))
-			}
-			h.Write(head[:])
-			h.Write(v)
-		}
-		if ok {
-			ids[i] = hex.EncodeToString(h.Sum(nil))[:16]
-		}
+		ids[i] = predID(pr.Text, pr.Params, arg)
 	}
 	return ids
+}
+
+// predID names one condition: see predIDs. It is "" when text is "" or a
+// value is not known.
+func predID(text string, params []int, arg func(n int) ([]byte, bool)) string {
+	if text == "" {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(text))
+	for _, n := range params {
+		v, known := arg(n)
+		if !known {
+			return ""
+		}
+		// A marker and the length keep NULL, "" and the boundaries
+		// between values apart.
+		var head [9]byte
+		if v != nil {
+			head[0] = 1
+			binary.BigEndian.PutUint64(head[1:], uint64(len(v)))
+		}
+		h.Write(head[:])
+		h.Write(v)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // noArgs is the arg function of a statement without parameters.

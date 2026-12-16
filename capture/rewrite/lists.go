@@ -419,6 +419,7 @@ func planSelectWith(s *pg_query.SelectStmt, root proto.Message, cat Catalog, o O
 	s.WithClause = nil
 	p := planSelect(s, sc, o)
 	s.WithClause = w
+	p.MayCheck = false // CheckOf takes no WITH
 	if p.Kind == Untracked && p.Reason != reasonNoWatched {
 		return p
 	}

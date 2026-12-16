@@ -59,3 +59,20 @@ func BenchmarkRecordCount(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkNoteRead measures what every tracked SELECT of one table now
+// costs in a transaction: keeping it, with its values, for an INSERT that
+// may follow (see check.go). Eight reads fill the list once.
+func BenchmarkNoteRead(b *testing.B) {
+	m := &Monitor{cfg: Config{KeyMode: HashKeys}, maxReads: 10000}
+	tbl := &rewrite.Table{Schema: "public", Name: "accounts", PK: []string{"id"}, Qualified: "public.accounts"}
+	read := &rewrite.Plan{Kind: rewrite.Read, Groups: []rewrite.Group{{Table: tbl}}, Hidden: 2, MayCheck: true}
+	args := []any{42}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		t := &Tx{m: m, txn: history.Txn{ID: "t"}}
+		for s := 0; s < 8; s++ {
+			t.noteRead("SELECT id FROM accounts WHERE owner = $1", read, args, s, 0)
+		}
+	}
+}

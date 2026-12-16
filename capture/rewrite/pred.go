@@ -137,6 +137,8 @@ func exprCheck(where *pg_query.Node, col func(*pg_query.ColumnRef) bool) (det, o
 			if m.TypeName == nil || len(m.TypeName.ArrayBounds) > 0 || !simpleType(m.TypeName) {
 				det = false
 			}
+		case *pg_query.TypeName:
+			return // the TypeCast above checked it
 		case *pg_query.FuncCall:
 			if m.Over != nil || m.AggStar || m.AggDistinct || m.AggFilter != nil ||
 				len(m.AggOrder) > 0 || m.AggWithinGroup || m.FuncVariadic || !immutableFunc(m.Funcname) {
