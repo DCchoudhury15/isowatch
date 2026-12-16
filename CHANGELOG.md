@@ -26,6 +26,23 @@ collector image are released together with the same version. See
   instead of PostgreSQL's scanner: 0.4 instead of 5.4 microseconds per
   statement. It is checked against PostgreSQL's scanner by a fuzz test.
 - `rewrite.Cache.Plan` and `rewrite.SplitComments` are new.
+- A condition with a cast to a simple type (`room = $1::int`) is now a read
+  by condition, as the limitations page already said. Before, any cast made
+  IsoWatch drop the condition and keep only the rows.
+- The alert for a cycle of reads by condition that only missed new rows (a
+  double booking) suggests a unique index or an exclusion constraint instead
+  of a relative update.
+- Check, then insert: a `SELECT` (or `count(*)`) that finds nothing,
+  followed by an `INSERT` into the same table, is now followed. The
+  `INSERT` also returns, for each condition the transaction read on that
+  table, whether its new row matches, and its snapshot, so two transactions
+  that both book the same room are reported as a write skew. pgx and
+  `database/sql`; not yet through the proxy. `rewrite.CheckOf`,
+  `rewrite.WithChecks`, `Plan.Insert`, `Plan.MayCheck` and `Plan.Checks` are
+  new.
+- A row inserted after a savepoint that is then rolled back is no longer
+  kept as a read by condition's own row (also for `NOT EXISTS`). No other
+  transaction could see it, so no read missed it.
 
 ### Added
 

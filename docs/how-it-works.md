@@ -111,7 +111,7 @@ A count that lists its own new comment (A's count lists A's comment) shows that 
 * B's count missed A's comment, which matches it: `B -rw-> A` (shown as `rw-pred`)
 * B replaced the issue version A wrote: `A -ww-> B`
 
-A cycle, and the alert says: *Stale value written to issue(1): txn B read rows of comment chosen by a condition (for example a count) but could not see comment(9), which txn A was writing at the same time, then replaced txn A's version of issue(1), so txn A's change to it is lost.*
+A cycle, and the alert says: *Stale value written to issue(1): txn B read rows of comment chosen by a condition (for example a count, or a check that finds nothing) but could not see comment(9), which txn A was writing at the same time, then replaced txn A's version of issue(1), so txn A's change to it is lost.*
 
 Again nothing is guessed. The comment's version is in a count's own result, and the snapshot comes from PostgreSQL. A link is only added when the snapshot proves the writer was still running (or had not started), and only between transactions that overlapped in time.
 
@@ -123,6 +123,15 @@ WHERE NOT EXISTS (SELECT 1 FROM booking WHERE room = $1 AND day = $2)
 ```
 
 When A and B run this at once, each check finds nothing and each inserts. The check is a read by condition. Its list holds the new row when the new row matches the condition, which `RETURNING` checks on `new.*`, so A's list shows that A's booking matches. B's snapshot shows A was still running, so `B -rw-> A`; the same holds the other way, `A -rw-> B`. A cycle of two: a write skew, with `"phantom": true`.
+
+Most apps write the check as its own statement:
+
+```sql
+SELECT id FROM booking WHERE room = $1 AND day = $2   -- nothing
+INSERT INTO booking (room, day) VALUES ($1, $2)
+```
+
+An empty result has no row to carry a snapshot. So IsoWatch keeps the transaction's last few reads by condition, and when the transaction inserts into the same table, it adds those conditions, checked on `new.*`, and `pg_current_snapshot()` to the `INSERT`'s `RETURNING`. A new row that matches is the check's own row, and the `INSERT`'s snapshot stands in for the check's. It was taken later, so a transaction it shows as still running was also running when the check ran: the link is still proven. The fix in the alert is a unique index or an exclusion constraint over the checked columns, since nothing was overwritten.
 
 ## 5c. A count over a join
 

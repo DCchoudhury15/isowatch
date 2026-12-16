@@ -56,6 +56,20 @@ These tests found two real bugs during development, both now fixed and covered b
 | REPEATABLE READ | yes, nobody is left on call | **write-skew** |
 | SERIALIZABLE | no, PostgreSQL rejects one | nothing (correct) |
 
+### Check, then insert (a double booking)
+
+`TestCheckThenInsertUnderLoad`: in each round, 8 transactions want the same room at once. Each one looks for a booking (a `SELECT ... LIMIT 1`, or a `count(*)`), finds none, and inserts one. Every round in which the room was booked twice must be reported, and nothing else.
+
+| Check | Rounds | Booked twice | Reported |
+|---|---|---|---|
+| `SELECT 1 ... LIMIT 1` | 100 | 99 | **99** |
+| `SELECT count(*) ...` | 100 | 100 | **100** |
+| `SELECT 1 ... LIMIT 1`, starts spread over 4 ms | 100 | 92 | **89** |
+| `SELECT count(*) ...`, starts spread over 4 ms | 100 | 90 | **90** |
+| `count(*)` after `pg_advisory_xact_lock(room)` | 100 | 0 | **0** |
+
+The 3 rounds missed with spread starts are the case in [Limitations](limitations.md#check-then-insert): when one booking commits between the other's check and its insert, the second INSERT's snapshot can no longer prove that its check missed the first booking. No round with one booking was ever reported. (The test in the repo runs 30 rounds of the first two and the locked case.)
+
 ## 4. Does protection stop the losses?
 
 Test: `TestProtectionStopsLosses`. The same buggy counter as in section 1 (16 workers, 640 increments), with transactions named `incr` and `ProtectFrom` called on every anomaly. Then the same code runs again for another 640 increments.

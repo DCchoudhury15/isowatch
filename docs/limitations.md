@@ -34,8 +34,9 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 
 ## Anomalies it cannot see yet
 
-* **Most phantoms.** A row that another transaction was inserting (or changing so that it matches) is invisible to a read by condition. IsoWatch sees this only for **aggregates** and for **inserts guarded by `NOT EXISTS`** (see "Reads by condition" below), and only once some read of the same condition lists that row while its writer is still in the window. A count that includes its own new row, as Gitea's comment count does, is enough, and so is the guarded insert's own new row. Not seen yet:
-  * plain `SELECT ... WHERE` without an aggregate: when it returns no rows, there is no row to carry the snapshot. So the "check nothing exists, then insert" pattern is seen only when the check and the insert are one `INSERT ... SELECT ... WHERE NOT EXISTS` statement, not two statements;
+* **Most phantoms.** A row that another transaction was inserting (or changing so that it matches) is invisible to a read by condition. IsoWatch sees this only for **aggregates**, for **inserts guarded by `NOT EXISTS`**, and for **a check followed by an insert** in the same transaction (see "Reads by condition" and "Check, then insert" below), and only once some read of the same condition lists that row while its writer is still in the window. A count that includes its own new row, as Gitea's comment count does, is enough, and so is an insert's own new row. Not seen yet:
+  * a check, then an insert, sent through the proxy (the one-statement `INSERT ... WHERE NOT EXISTS` is followed there), or with an `INSERT` prepared through `database/sql` (`db.Prepare`), whose SQL cannot change;
+  * a check followed by an `UPDATE` that moves a row into the checked condition, instead of an `INSERT`;
   * `EXISTS (...)` in a `SELECT`, `NOT EXISTS` under `OR` or correlated with the outer query, and an insert of a row that does not match its own `NOT EXISTS` condition when nothing else lists that row;
   * in an aggregate over a join, rows added to the joined table (only the driving table's condition is followed, see "Aggregates over a join");
   * a missed row that no read of the same condition ever lists, for example when nobody counts again after the insert.
@@ -104,6 +105,28 @@ WHERE NOT EXISTS (SELECT 1 FROM booking WHERE room = $1 AND day = $2)
 Two of these at the same time both find nothing and both insert: a double booking. The `NOT EXISTS` is a read by condition with the same rules as above. A row is returned only when the check found nothing, so its list holds no rows of the table. It holds the new row itself when the new row matches the condition, which `RETURNING` checks again on `new.*`. That is how each transaction's check is shown to have missed the other's row. Only a `NOT EXISTS` that is a top level condition of the `INSERT`'s `WHERE` (joined by `AND`) is followed, over one watched table, without `OFFSET`, `GROUP BY`, `DISTINCT` or `FOR UPDATE`; `LIMIT 1` is fine. A unique index on the condition's columns is still the real fix.
 
 **Cost.** For an aggregate subquery inside an `UPDATE` or `DELETE`, a copy of it runs once more in `RETURNING` to list the rows it read, so the count is computed twice. A guarded insert only checks its condition once more on its own new row. On an indexed condition (like `issue_id = $1`) that is cheap; on a count over many rows it doubles that work.
+
+### Check, then insert
+
+```sql
+SELECT id FROM booking WHERE room = $1 AND day = $2   -- finds nothing
+INSERT INTO booking (room, day, who) VALUES ($1, $2, $3)
+```
+
+The same double booking, in two statements. The `SELECT` is a read by condition, but when it finds nothing there is no row to carry its snapshot, and no later read shows that the other transaction's row matches. So the `INSERT` carries both: when a transaction inserts into a table it read by a condition earlier, IsoWatch adds to the `INSERT`'s `RETURNING` the earlier condition, checked on `new.*`, and the snapshot. The condition's values are sent again as extra parameters. Each new row that matches is recorded as the check's own row, and the check gets the `INSERT`'s snapshot.
+
+That snapshot is taken after the check, which is safe: a transaction it shows as still running was also running (or had not started) when the check ran. But it can miss a race. When the other transaction commits between this one's check and its insert, the later snapshot sees it as committed, and the race is not reported. Spread over 4 ms, 3 of 92 double bookings were missed this way ([Results](results.md#check-then-insert-a-double-booking)). An aggregate check (`count(*)`) has its own snapshot and does not have this gap.
+
+Which reads count as a check:
+
+* a `SELECT` of one watched table, or an aggregate over one, with a condition that follows the rules above and does not pin the whole primary key (an insert of the same key fails on the key instead). `LIMIT` with a constant of at least 1 and `FOR UPDATE` are fine; `OFFSET`, `LIMIT $1` and `SKIP LOCKED` are not, because an empty result then does not mean that no row matches;
+* one of the last 8 such reads of the transaction;
+* with values that are plain values (numbers, text, `bool`, `[]byte`, `time.Time` and similar). A pointer or a slice could be changed by the app before the insert, so a read that uses one is not kept;
+* with a condition IsoWatch can check on the new row without any chance of an error, because the check runs inside your `INSERT`. Allowed: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `= ANY(...)`, of a column (or `lower`, `upper`, `btrim` and `length` of one) and a parameter, a constant or another column, joined by `AND`, `OR` and `NOT`. Not allowed: arithmetic, casts of columns, casts to `float`, and `LIKE` (a pattern that ends with the escape character fails on some rows, and a check that found nothing never met one).
+
+A read that did not decide the insert is reported too: reading the chat's messages, then posting one, while someone else does the same at once, is a write skew that `SERIALIZABLE` would reject. A unique index (or an exclusion constraint) over the checked columns is the usual fix for a real double booking.
+
+**Cost.** An `INSERT` after such a read returns one more short column per check and the snapshot. We measured no difference on a check plus insert transaction (about 0.5 ms either way, within the noise). Every other statement is unchanged; a `SELECT` that can be a check is remembered with a copy of its values.
 
 Conditions are compared as text written in one form: `SELECT 1 FROM schema.table WHERE ...`, with the table's own name or alias taken off its columns. So `FROM comment c WHERE c.issue_id = $1` and `FROM comment WHERE issue_id = $1` are the same condition.
 
