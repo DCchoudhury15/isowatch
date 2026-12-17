@@ -1,0 +1,80 @@
+name: land scheduled commits
+
+# Commits on a branch named scheduled/YYYY-MM-DD are put on main on that
+# day (UTC), as new commits made at that time by the same author, and the
+# branch is deleted. On other days this does nothing.
+#
+#   git push origin HEAD:scheduled/2026-12-18
+#
+# Run it by hand with dry_run to see what it would do without pushing.
+
+on:
+  schedule:
+    - cron: "30 5 * * *" # 11:00 in India
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Day of the branch to land (YYYY-MM-DD), default today in UTC"
+        required: false
+      dry_run:
+        description: "Make the commits but do not push them"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: land-scheduled
+  cancel-in-progress: false
+
+jobs:
+  land:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Find the branch
+        id: find
+        env:
+          DAY: ${{ inputs.date }}
+        run: |
+          day="${DAY:-$(date -u +%F)}"
+          branch="scheduled/$day"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "branch=$branch" >> "$GITHUB_OUTPUT"
+            echo "Landing $branch"
+          else
+            echo "No branch $branch, nothing to do"
+          fi
+
+      - name: Make the commits on main
+        if: steps.find.outputs.branch != ''
+        env:
+          BRANCH: ${{ steps.find.outputs.branch }}
+        run: |
+          git fetch origin "$BRANCH"
+          base="$(git merge-base origin/main FETCH_HEAD)"
+          for c in $(git rev-list --reverse --no-merges "$base..FETCH_HEAD"); do
+            git config user.name "$(git log -1 --format=%an "$c")"
+            git config user.email "$(git log -1 --format=%ae "$c")"
+            git cherry-pick --no-commit "$c"
+            git commit --quiet --reuse-message="$c" --reset-author
+          done
+          git log --format='%h %an %ad %s' --date=iso "origin/main..HEAD"
+
+      - name: Push and start CI
+        if: steps.find.outputs.branch != '' && !inputs.dry_run
+        env:
+          BRANCH: ${{ steps.find.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push origin HEAD:main
+          git push origin --delete "$BRANCH"
+          # A push made with this workflow's token does not start other
+          # workflows, so start CI by hand.
+          gh workflow run ci.yml --ref main
