@@ -206,3 +206,50 @@ func TestCastKeepsCondition(t *testing.T) {
 		t.Fatalf("a date depends on settings, plan %+v", p)
 	}
 }
+
+func TestExistsPlans(t *testing.T) {
+	yes := map[string][]string{
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1 AND day = $2)":            {"SELECT 1 FROM public.booking WHERE room = $1 AND day = $2"},
+		"SELECT NOT EXISTS (SELECT id FROM booking b WHERE b.who = $1 LIMIT 1) AS free": {"SELECT 1 FROM public.booking WHERE who = $1"},
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = 1), EXISTS (SELECT 1 FROM seat WHERE flight = $1)": {
+			"SELECT 1 FROM public.booking WHERE room = 1", "SELECT 1 FROM public.seat WHERE flight = $1"},
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE day > now()::date)": {""}, // listed, no condition
+		"SELECT EXISTS (SELECT 1 FROM booking)":                         {"SELECT 1 FROM public.booking"},
+	}
+	for sql, texts := range yes {
+		p := Make(sql, bookingCat)
+		if p.Kind != AggRead || len(p.Preds) != len(texts) {
+			t.Errorf("%s: %+v", sql, p)
+			continue
+		}
+		for i, want := range texts {
+			if p.Preds[i].Text != want {
+				t.Errorf("%s: condition %d %q, want %q", sql, i, p.Preds[i].Text, want)
+			}
+		}
+		if want := len(texts) + 1; texts[0] != "" && (p.Snap != want || p.Hidden != want) {
+			t.Errorf("%s: snap %d hidden %d", sql, p.Snap, p.Hidden)
+		}
+		if !strings.Contains(p.SQL, "LIMIT 1) _isowatch_rows") {
+			t.Errorf("%s: list not capped at one row: %s", sql, p.SQL)
+		}
+	}
+	no := []string{
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1) FROM seat",                      // a FROM
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1) WHERE $2",                       // a WHERE
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1), 1",                             // another output
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1 OFFSET 1)",                       // OFFSET
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1 FOR UPDATE)",                     // locks
+		"SELECT EXISTS (SELECT 1 FROM booking b JOIN seat s ON s.who = b.who)",                 // a join
+		"SELECT EXISTS (SELECT 1 FROM other WHERE x = 1)",                                      // not watched
+		"SELECT EXISTS (SELECT room FROM booking GROUP BY room)",                               // grouped
+		"SELECT (SELECT count(*) FROM booking) > 0",                                            // not EXISTS
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1) ORDER BY 1",                     // ORDER BY
+		"SELECT EXISTS (SELECT 1 FROM booking WHERE room = $1) OR EXISTS (SELECT 1 FROM seat)", // OR
+	}
+	for _, sql := range no {
+		if p := Make(sql, bookingCat); p.Kind == AggRead {
+			t.Errorf("%s: tracked as %+v", sql, p)
+		}
+	}
+}

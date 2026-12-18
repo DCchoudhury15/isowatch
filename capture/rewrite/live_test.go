@@ -68,6 +68,9 @@ func TestRewrittenSQLRunsOnPostgres(t *testing.T) {
 		"WITH u AS (UPDATE accounts SET balance = 0 WHERE id = $1 RETURNING id) SELECT seat_no FROM seats WHERE show_id = (SELECT id FROM u) FOR UPDATE",
 		"WITH sub AS (INSERT INTO accounts (id) VALUES (9002) RETURNING *) SELECT id FROM sub",
 		"WITH x AS (SELECT 1) SELECT id FROM accounts",
+		"SELECT EXISTS (SELECT 1 FROM accounts WHERE balance > $1)",
+		"SELECT NOT EXISTS (SELECT id FROM accounts a WHERE a.balance = 2 LIMIT 1) AS free, EXISTS (SELECT 1 FROM seats WHERE show_id = $1)",
+		"SELECT EXISTS (SELECT 1 FROM billing.ledger)",
 	}
 	for _, q := range queries {
 		p := Make(q, cat)
@@ -583,4 +586,57 @@ func mustWhere(t *testing.T, cond string) *pg_query.Node {
 		t.Fatal(err)
 	}
 	return tree.Stmts[0].Stmt.GetSelectStmt().WhereClause
+}
+
+// SELECT EXISTS gives the app the same answer with IsoWatch, and lists at
+// most one of the rows it found.
+func TestExistsOnPostgres(t *testing.T) {
+	dsn := os.Getenv("ISOWATCH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ISOWATCH_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `CREATE TABLE iw_ex (id int PRIMARY KEY, room int); INSERT INTO iw_ex SELECT g, g % 3 FROM generate_series(1, 30) g`); err != nil {
+		t.Fatal(err)
+	}
+	c := fakeCatalog{"public.iw_ex": {Schema: "public", Name: "iw_ex", PK: []string{"id"}, Unqualified: true, Columns: []string{"id", "room"}}}
+	p := Make("SELECT EXISTS (SELECT 1 FROM iw_ex WHERE room = $1), NOT EXISTS (SELECT 1 FROM iw_ex WHERE room = $1 AND id > $2)", c)
+	if p.Kind != AggRead || len(p.Preds) != 2 || p.Snap != 3 {
+		t.Fatalf("plan %+v", p)
+	}
+	for _, tc := range []struct {
+		room, id int
+		a, b     bool
+		la, lb   int
+	}{
+		{1, 0, true, false, 1, 1},
+		{2, 100, true, true, 1, 0},
+		{7, 0, false, true, 0, 0},
+	} {
+		var a, b bool
+		var la, lb, snap string
+		if err := tx.QueryRow(ctx, p.SQL, tc.room, tc.id).Scan(&a, &b, &la, &lb, &snap); err != nil {
+			t.Fatalf("%s: %v", p.SQL, err)
+		}
+		var ra, rb [][]string
+		if err := json.Unmarshal([]byte(la), &ra); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(lb), &rb); err != nil {
+			t.Fatal(err)
+		}
+		if a != tc.a || b != tc.b || len(ra) != tc.la || len(rb) != tc.lb || snap == "" {
+			t.Errorf("room %d, id %d: %v %v, lists %s %s", tc.room, tc.id, a, b, la, lb)
+		}
+	}
 }

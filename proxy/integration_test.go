@@ -821,3 +821,161 @@ func TestWithAndGroupByThroughProxy(t *testing.T) {
 		})
 	}
 }
+
+// A check, then an insert, through the proxy in every query exec mode: two
+// at once both book the room, and each check missed the other's row. One
+// after the other, the second finds the first and books nothing. The app
+// gets its RETURNING id and command tags as without IsoWatch, also after
+// DISCARD ALL (the hidden statement is parsed again every time), and a
+// second INSERT in a transaction reuses it.
+func TestCheckThenInsertThroughProxy(t *testing.T) {
+	booking := tableName("px_book2")
+	h := newHarness(t, map[string]string{booking: "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL"})
+	checks := []string{
+		fmt.Sprintf("SELECT id FROM %s WHERE room = $1 AND day = $2", booking),
+		fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE room = $1 AND day = $2)", booking),
+	}
+	insert := fmt.Sprintf("INSERT INTO %s (id, room, day) VALUES ($1, $2, $3) RETURNING id", booking)
+	for _, mode := range modes {
+		for ci, check := range checks {
+			t.Run(fmt.Sprintf("%s/%d", mode, ci), func(t *testing.T) {
+				h.reset()
+				h.exec("DELETE FROM " + booking)
+				pool := h.pool(mode)
+				ctx := context.Background()
+				look := func(tx pgx.Tx) bool {
+					rows, err := tx.Query(ctx, check, 5, 7)
+					if err != nil {
+						t.Fatal(err)
+					}
+					found := false
+					for rows.Next() {
+						vals, err := rows.Values()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(vals) != 1 {
+							t.Fatalf("%d columns", len(vals))
+						}
+						if b, ok := vals[0].(bool); !ok || b {
+							found = true
+						}
+					}
+					if err := rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					return found
+				}
+				book := func(tx pgx.Tx, id int) {
+					var got int
+					if err := tx.QueryRow(ctx, insert, id, 5, 7).Scan(&got); err != nil || got != id {
+						t.Fatalf("insert: id %d, %v", got, err)
+					}
+				}
+				c1, _ := pool.Acquire(ctx)
+				defer c1.Release()
+				c2, _ := pool.Acquire(ctx)
+				defer c2.Release()
+
+				// One after the other.
+				t1, err := c1.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if look(t1) {
+					t.Fatal("found a booking")
+				}
+				book(t1, 1)
+				if err := t1.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				t2, err := c2.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !look(t2) {
+					t.Fatal("the second check did not find the first booking")
+				}
+				if err := t2.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, anomalies := h.reported(); len(anomalies) != 0 {
+					t.Fatalf("one after the other: %+v", anomalies)
+				}
+
+				// At once, after DISCARD ALL on one connection. (pgx's own
+				// statement cache does not survive DISCARD ALL, with or
+				// without the proxy, so not in that mode.)
+				h.exec("DELETE FROM " + booking)
+				if mode != pgx.QueryExecModeCacheStatement {
+					if _, err := c1.Exec(ctx, "DISCARD ALL"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t1, err = c1.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t2, err = c2.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if look(t1) || look(t2) {
+					t.Fatal("found a booking")
+				}
+				book(t1, 1)
+				book(t2, 2)
+				book(t1, 3) // the hidden statement again
+				for _, tx := range []pgx.Tx{t1, t2} {
+					if err := tx.Commit(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_, anomalies := h.reported()
+				if len(anomalies) != 1 || anomalies[0].Kind != checker.WriteSkew || !anomalies[0].Phantom {
+					t.Fatalf("want one write skew through a condition, got %+v", anomalies)
+				}
+			})
+		}
+	}
+}
+
+// A read in one transaction is never the check of an INSERT in the next,
+// also when both run outside BEGIN on the same connection: the INSERT
+// still carries the condition (the client side cannot tell where the
+// first transaction ended), but nothing is recorded from it.
+func TestCheckFromAnotherTransactionIsNotUsed(t *testing.T) {
+	booking := tableName("px_book3")
+	h := newHarness(t, map[string]string{booking: "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL"})
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			h.reset()
+			h.exec("DELETE FROM " + booking)
+			ctx := context.Background()
+			c, err := h.pool(mode).Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release()
+			if _, err := c.Exec(ctx, fmt.Sprintf("SELECT count(*) FROM %s WHERE room = $1 AND day = $2", booking), 5, 7); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO %s (id, room, day) VALUES ($1, $2, $3)", booking), 1, 5, 7); err != nil {
+				t.Fatal(err)
+			}
+			txns, _ := h.reported()
+			inserts := 0
+			for _, x := range txns {
+				if len(x.Writes) > 0 {
+					inserts++
+					if len(x.Preds) != 0 {
+						t.Fatalf("the insert recorded a condition from another transaction: %+v", x.Preds)
+					}
+				}
+			}
+			if inserts != 1 {
+				t.Fatalf("%d inserting transactions reported, want 1", inserts)
+			}
+		})
+	}
+}

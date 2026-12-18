@@ -271,6 +271,7 @@ func (c *conn) start(pt *portal) {
 		} else {
 			pt.stmt = rec.Statement(pt.info.original, pt.info.plan)
 		}
+		c.startChecks(pt, rec)
 	}
 }
 

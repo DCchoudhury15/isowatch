@@ -24,11 +24,22 @@ func checkThenBook(t *testing.T, m *Monitor, pool *pgxpool.Pool, booking, check 
 	t.Helper()
 	ctx := context.Background()
 	look := func(tx *Tx) bool {
-		var n int
-		if err := tx.QueryRow(ctx, fmt.Sprintf(check, booking), 5, 7).Scan(&n); err != nil && err != pgx.ErrNoRows {
+		var v any
+		if err := tx.QueryRow(ctx, fmt.Sprintf(check, booking), 5, 7).Scan(&v); err != nil && err != pgx.ErrNoRows {
 			t.Fatal(err)
 		}
-		return n > 0
+		switch x := v.(type) {
+		case bool:
+			return x
+		case int32:
+			return x > 0
+		case int64:
+			return x > 0
+		case nil:
+			return false
+		}
+		t.Fatalf("check returned %T", v)
+		return false
 	}
 	insert := func(tx *Tx, id int) {
 		var got int
@@ -92,6 +103,7 @@ func TestDoubleBookingThroughCheckThenInsert(t *testing.T) {
 		"SELECT id FROM %s WHERE room = $1 AND day = $2",
 		"SELECT count(*) FROM %s WHERE room = $1 AND day = $2",
 		"SELECT 1 FROM %s WHERE day = $2 AND room = $1 LIMIT 1 FOR UPDATE",
+		"SELECT EXISTS (SELECT 1 FROM %s WHERE room = $1 AND day = $2)",
 	} {
 		t.Run(strings.Fields(check)[1], func(t *testing.T) {
 			booking := table(t, pool, "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL")
@@ -460,5 +472,51 @@ func TestRolledBackInsertIsNotOwn(t *testing.T) {
 	}
 	if strings.Join(own, ",") != "1,4" {
 		t.Fatalf("own rows %v, want 1 and 4; conditions %+v", own, x.Preds)
+	}
+}
+
+// A slice of values, as for room = ANY($1), is copied when the check
+// runs: the app changing it before the insert changes nothing. A slice of
+// pointers is not kept.
+func TestCheckKeepsCopiesOfSlices(t *testing.T) {
+	rooms := []int{5, 6}
+	kept, ok := keepArgs(nil, []any{rooms, []string{"a"}, []byte("b"), 7})
+	if !ok || len(kept) != 4 {
+		t.Fatalf("kept %v, %v", kept, ok)
+	}
+	rooms[0] = 9
+	if got := kept[0].([]int); got[0] != 5 {
+		t.Fatalf("the copy changed: %v", got)
+	}
+	x := 1
+	if _, ok := keepArgs(nil, []any{[]*int{&x}}); ok {
+		t.Fatal("a slice of pointers was kept")
+	}
+	if _, ok := keepArgs(nil, []any{map[string]int{}}); ok {
+		t.Fatal("a map was kept")
+	}
+	pool := testPool(t)
+	ctx := context.Background()
+	booking := table(t, pool, "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL")
+	m, txns := historyMonitor(t, pool, booking)
+	tx, err := m.Begin(ctx, pool, pgx.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rooms = []int{5, 6}
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SELECT id FROM %s WHERE room = ANY($1) AND day = $2", booking), rooms, 7); err != nil {
+		t.Fatal(err)
+	}
+	rooms[0] = 8 // a later change by the app
+	if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s (id, room, day) VALUES (1, 5, 7), (2, 8, 7)", booking)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	x0 := txns()[0]
+	if len(x0.Preds) != 1 || len(x0.Preds[0].Own) != 1 || x0.Preds[0].Own[0].Key != "1" {
+		t.Fatalf("want room 5 matched by the check as it ran, got %+v", x0.Preds)
 	}
 }

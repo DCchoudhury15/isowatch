@@ -99,9 +99,18 @@ func (c *conn) query(body []byte) error {
 		return writeMsg(c.sw, 'Q', body)
 	}
 	info := c.prepare(sql)
-	e := &entry{typ: 'Q', info: info, portal: &portal{info: info}}
+	pt := &portal{info: info}
+	if info.tracked() && info.plan.Insert {
+		if cp, from, _ := c.checksFor(info, 0, true); cp != info.plan {
+			ci := *info
+			ci.plan = cp
+			info, pt.info, pt.checks = &ci, &ci, from
+		}
+	}
+	e := &entry{typ: 'Q', info: info, portal: pt}
 	c.sideEffects(e, info)
 	c.q.push(e)
+	c.noteSent(info, pt, nil)
 	if !info.tracked() {
 		return writeMsg(c.sw, 'Q', body)
 	}
@@ -220,6 +229,19 @@ func (c *conn) bind(body []byte) error {
 			return err
 		}
 	}
+	pt := &portal{info: info}
+	if info.tracked() && (capture.NeedsArgs(info.plan) || capture.CanCheck(info.plan) || info.plan.Insert) {
+		// The values name the statement's reads by condition. Unknown
+		// values only mean those reads are recorded as plain reads.
+		pt.args, pt.argsOK = bindParams(body)
+	}
+	if info.tracked() && info.plan.Insert && pt.argsOK {
+		if cp, from, extra := c.checksFor(info, len(pt.args), false); cp != info.plan {
+			if out, ok := bindWith(body, checkStmt, extra, cp.Hidden); ok {
+				return c.bindChecks(portalName, pt, info, cp, from, out)
+			}
+		}
+	}
 	// After reprepare: its Close and Parse go out before this Bind.
 	c.q.push(&entry{typ: 'B'})
 	if len(c.portals) >= 10000 {
@@ -227,11 +249,11 @@ func (c *conn) bind(body []byte) error {
 		// close them should not make this map grow forever.
 		c.portals = map[string]*portal{}
 	}
-	pt := &portal{info: info}
-	if info.tracked() && capture.NeedsArgs(info.plan) {
-		// The values name the statement's reads by condition. Unknown
-		// values only mean those reads are recorded as plain reads.
-		pt.args, pt.argsOK = bindParams(body)
+	if pt.argsOK && capture.CanCheck(info.plan) {
+		pt.sentArgs = pt.args // for an INSERT that may check it
+	}
+	if pt.argsOK && !capture.NeedsArgs(info.plan) {
+		pt.args, pt.argsOK = nil, false
 	}
 	c.portals[portalName] = pt
 	if info.tracked() && info.plan.Hidden > 0 {
@@ -268,7 +290,40 @@ func (c *conn) execute(body []byte) error {
 	e := &entry{typ: 'E', info: pt.info, portal: pt}
 	c.sideEffects(e, pt.info)
 	c.q.push(e)
+	c.noteSent(pt.info, pt, pt.sentArgs)
 	return writeMsg(c.sw, 'E', body)
+}
+
+// bindChecks sends an INSERT's Bind through the hidden statement, parsed
+// again with the plan that carries the checks: Close and Parse first,
+// whose replies the client does not see, then the Bind with the extra
+// values (out).
+func (c *conn) bindChecks(portalName string, pt *portal, info *stmtInfo, cp *rewrite.Plan, from []carried, out []byte) error {
+	ci := *info
+	ci.plan = cp
+	pt.info, pt.checks = &ci, from
+	if !capture.NeedsArgs(cp) {
+		pt.args, pt.argsOK = nil, false
+	}
+	params := info.params
+	if params == nil {
+		params = []byte{0, 0}
+	}
+	c.q.push(&entry{typ: 'C', target: 'S', name: checkStmt, internal: true})
+	c.q.push(&entry{typ: 'P', name: checkStmt, internal: true})
+	c.q.push(&entry{typ: 'B'})
+	if len(c.portals) >= 10000 {
+		c.portals = map[string]*portal{}
+	}
+	c.portals[portalName] = pt
+	closeBody := append(append([]byte{'S'}, checkStmt...), 0)
+	if err := writeMsg(c.sw, 'C', closeBody); err != nil {
+		return err
+	}
+	if err := writeMsg(c.sw, 'P', parseBody(checkStmt, withComments(cp.SQL, info.comments), params)); err != nil {
+		return err
+	}
+	return writeMsg(c.sw, 'B', out)
 }
 
 func (c *conn) closeMsg(body []byte) error {

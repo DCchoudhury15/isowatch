@@ -88,9 +88,9 @@ func (t *Tx) noteRead(original string, p *rewrite.Plan, args []any, stmt, q int)
 }
 
 // keepArgs appends copies of argument values to out, so that the app
-// changing them later cannot change what the check read. A pointer or a
-// value that holds one (other than []byte, which is copied, and
-// time.Time) is refused.
+// changing them later cannot change what the check read. Slices of plain
+// values ([]byte, []int, []string...) are copied. A pointer, or another
+// value that holds one (other than time.Time), is refused.
 func keepArgs(out, args []any) ([]any, bool) {
 	for _, a := range args {
 		switch v := a.(type) {
@@ -103,15 +103,41 @@ func keepArgs(out, args []any) ([]any, bool) {
 			}
 			out = append(out, v)
 		default:
-			switch reflect.TypeOf(a).Kind() {
-			case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface, reflect.Chan,
+			rv := reflect.ValueOf(a)
+			switch rv.Kind() {
+			case reflect.Slice:
+				// A slice of plain values, like []int for = ANY($1), is
+				// copied.
+				if !plainKind(rv.Type().Elem().Kind()) {
+					return out, false
+				}
+				if rv.IsNil() {
+					out = append(out, v)
+					break
+				}
+				c := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+				reflect.Copy(c, rv)
+				out = append(out, c.Interface())
+			case reflect.Pointer, reflect.Map, reflect.Interface, reflect.Chan,
 				reflect.Func, reflect.UnsafePointer:
 				return out, false
+			default:
+				out = append(out, v)
 			}
-			out = append(out, v)
 		}
 	}
 	return out, true
+}
+
+// plainKind reports a kind whose values hold no pointers.
+func plainKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64, reflect.String:
+		return true
+	}
+	return false
 }
 
 // sqlArgs returns the values of database/sql parameters by position, or
@@ -165,13 +191,7 @@ func (t *Tx) checksFor(p *rewrite.Plan, nargs int) (*rewrite.Plan, []any) {
 			for j, n := range pr.Params {
 				v[j] = c.args[n-1] // predID checked that n is in range
 			}
-			it := checkItem{table: table, id: id, stmt: c.stmt, q: c.q, reads: c.reads, preds: c.preds}
-			for k := len(t.txn.Preds) - 1; k >= c.preds; k-- {
-				if pd := &t.txn.Preds[k]; pd.Stmt == c.stmt && pd.Pred == id {
-					it.pi = int32(k + 1)
-					break
-				}
-			}
+			it := t.item(table, id, c.stmt, c.q, c.reads, c.preds)
 			conds, items, vals = append(conds, pr.Text), append(items, it), append(vals, v)
 		}
 	}
@@ -192,6 +212,20 @@ func (t *Tx) checksFor(p *rewrite.Plan, nargs int) (*rewrite.Plan, []any) {
 	return cp, extra
 }
 
+// item is one condition an INSERT carries, from a read that ran as
+// statement stmt (query q) when the transaction had reads and preds of
+// each. A read by condition the read already recorded is reused.
+func (t *Tx) item(table, id string, stmt, q, reads, preds int) checkItem {
+	it := checkItem{table: table, id: id, stmt: stmt, q: q, reads: reads, preds: preds}
+	for k := len(t.txn.Preds) - 1; k >= preds && k >= 0; k-- {
+		if pd := &t.txn.Preds[k]; pd.Stmt == stmt && pd.Pred == id {
+			it.pi = int32(k + 1)
+			break
+		}
+	}
+	return it
+}
+
 // recordChecks records, for one row an INSERT with checks returned, the
 // conditions its new row matches.
 func (t *Tx) recordChecks(p *rewrite.Plan, hidden [][]byte) {
@@ -204,6 +238,9 @@ func (t *Tx) recordChecks(p *rewrite.Plan, hidden [][]byte) {
 	}
 	for i, c := range p.Checks {
 		it := &t.run.items[i]
+		if it.id == "" {
+			continue // not known
+		}
 		if c.Col >= len(hidden) || hidden[c.Col] == nil || !t.rl.parse(hidden[c.Col]) || t.rl.rows() == 0 {
 			continue
 		}
@@ -294,4 +331,64 @@ func (c *smallCache[V]) put(key string, v V) {
 		c.old, c.cur = c.cur, make(map[string]V)
 	}
 	c.cur[key] = v
+}
+
+// For programs that send statements themselves, like the IsoWatch proxy
+// (see Recorder): the same checks, in steps.
+
+// CanCheck reports whether an INSERT later in the transaction can check a
+// tracked read with this plan.
+func CanCheck(p *rewrite.Plan) bool { return noteable(p) }
+
+// CheckConds returns the conditions of a read that an INSERT into their
+// table can check. original is the read's SQL as planned.
+func (m *Monitor) CheckConds(original string, p *rewrite.Plan) []rewrite.Pred {
+	if !noteable(p) {
+		return nil
+	}
+	return m.checkConds(&checkRead{original: original, plan: p})
+}
+
+// CheckPlan returns an INSERT plan with conditions (Pred texts) added, to
+// be sent with the values of their parameters after the base the INSERT
+// has (see rewrite.WithChecks), or nil when none can be added.
+func (m *Monitor) CheckPlan(p *rewrite.Plan, conds []string, base int) *rewrite.Plan {
+	return m.checkPlan(p, conds, base)
+}
+
+// CheckFrom is an earlier read whose condition an INSERT carries.
+type CheckFrom struct {
+	Stmt Stmt         // the read, as Statement or StatementArgs returned it
+	Pred rewrite.Pred // its condition
+	Args [][]byte     // its values, as StatementArgs takes them; nil without parameters
+}
+
+// Checks tells the Recorder, after Statement and before Row, which earlier
+// reads of this transaction an INSERT run with a CheckPlan carries:
+// from[i] is the read of p.Checks[i], nil when not known.
+func (r *Recorder) Checks(p *rewrite.Plan, from []*CheckFrom) {
+	t := &r.t
+	t.run = nil
+	if len(p.Checks) == 0 || len(from) != len(p.Checks) || len(p.Groups) == 0 {
+		return
+	}
+	table := p.Groups[0].Table.QualifiedName()
+	run := &checkRun{plan: p, items: make([]checkItem, len(p.Checks))}
+	for i, f := range from {
+		if f == nil || f.Stmt.n >= t.stmt || f.Pred.Table == nil || f.Pred.Table.QualifiedName() != table {
+			continue
+		}
+		args := f.Args
+		id := predID(f.Pred.Text, f.Pred.Params, func(n int) ([]byte, bool) {
+			if n < 1 || n > len(args) {
+				return nil, false
+			}
+			return args[n-1], true
+		})
+		if id == "" {
+			continue
+		}
+		run.items[i] = t.item(table, id, f.Stmt.n, f.Stmt.q, f.Stmt.reads, f.Stmt.preds)
+	}
+	t.run = run
 }

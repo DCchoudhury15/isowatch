@@ -407,6 +407,11 @@ func planSelect(s *pg_query.SelectStmt, cat Catalog, o Options) *Plan {
 	case len(s.WindowClause) > 0:
 		return &Plan{Kind: Untracked, Reason: "WINDOW clause"}
 	}
+	if len(s.FromClause) == 0 {
+		if p, ok := planExists(s, cat); ok {
+			return p
+		}
+	}
 	for _, t := range s.TargetList {
 		if hasAggregate(t) {
 			return planAggregate(s, cat, o)

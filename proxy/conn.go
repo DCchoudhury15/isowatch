@@ -44,6 +44,12 @@ type portal struct {
 	args   [][]byte
 	argsOK bool
 
+	// checks: the reads whose conditions an INSERT carries, see check.go.
+	// sentArgs: the values of a read an INSERT may check. Both are set by
+	// the client side before the entry is queued.
+	checks   []carried
+	sentArgs [][]byte
+
 	started bool
 	rec     *capture.Recorder
 	stmt    capture.Stmt
@@ -90,6 +96,8 @@ type conn struct {
 	// Client side only.
 	portals map[string]*portal
 	qplans  *rewrite.Cache // plans for a connection with another search_path
+	sent    []sentRead     // reads an INSERT may check, see check.go
+	nsent   int
 
 	// search_path: statements sent that may change it and are not answered
 	// yet, and whether the server reported a different one.

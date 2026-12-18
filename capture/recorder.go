@@ -24,6 +24,8 @@ type Recorder struct {
 type Stmt struct {
 	n, q int
 	pids []string
+	// len(Reads) and len(Preds) of the transaction when it started
+	reads, preds int
 }
 
 // NewRecorder starts recording a transaction. Its isolation level is the
@@ -79,7 +81,8 @@ func (r *Recorder) StatementArgs(original string, p *rewrite.Plan, args [][]byte
 
 func (r *Recorder) statement(original string, p *rewrite.Plan, arg func(int) ([]byte, bool)) Stmt {
 	r.t.m.tracked.Add(1)
-	s := Stmt{n: r.t.stmt, q: r.t.queryIndex(original, p.Normalized), pids: predIDs(p, arg)}
+	s := Stmt{n: r.t.stmt, q: r.t.queryIndex(original, p.Normalized), pids: predIDs(p, arg),
+		reads: len(r.t.txn.Reads), preds: len(r.t.txn.Preds)}
 	r.t.stmt++
 	return s
 }

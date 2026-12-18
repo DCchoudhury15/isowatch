@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,5 +156,82 @@ func TestSameMessagesAsDirect(t *testing.T) {
 	txns, _ := h.reported()
 	if len(txns) != 1 || len(txns[0].Reads) != 2 {
 		t.Fatalf("want one transaction with 2 reads, got %+v", txns)
+	}
+}
+
+// A check, then an insert, at the level of protocol messages: every reply
+// through the proxy is the same as directly, byte for byte, although the
+// INSERT goes out through the hidden statement with extra values. Also
+// when an error earlier in the same batch makes PostgreSQL skip the
+// hidden statement's Close and Parse, and in the simple protocol.
+func TestCheckThenInsertSameMessagesAsDirect(t *testing.T) {
+	tb := tableName("px_rawbook")
+	h := newHarness(t, map[string]string{tb: "id int PRIMARY KEY, room int NOT NULL, day int NOT NULL"})
+	check := &pgproto3.Parse{Query: fmt.Sprintf("SELECT id FROM %s WHERE room = $1 AND day = $2", tb)}
+	runCheck := []pgproto3.FrontendMessage{
+		check,
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("5"), {0, 0, 0, 7}}, ParameterFormatCodes: []int16{0, 1}},
+		&pgproto3.Execute{},
+	}
+	insert := func(id byte) []pgproto3.FrontendMessage {
+		return []pgproto3.FrontendMessage{
+			&pgproto3.Bind{PreparedStatement: "ins", Parameters: [][]byte{{0, 0, 0, id}, []byte("5"), []byte("7")},
+				ParameterFormatCodes: []int16{1, 0, 0}, ResultFormatCodes: []int16{1}},
+			&pgproto3.Describe{ObjectType: 'P'},
+			&pgproto3.Execute{},
+		}
+	}
+	with := func(parts ...[]pgproto3.FrontendMessage) []pgproto3.FrontendMessage {
+		var out []pgproto3.FrontendMessage
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return append(out, &pgproto3.Sync{})
+	}
+	steps := [][]pgproto3.FrontendMessage{
+		{
+			&pgproto3.Parse{Name: "ins", Query: fmt.Sprintf("INSERT INTO %s (id, room, day) VALUES ($1, $2, $3) RETURNING id", tb)},
+			&pgproto3.Describe{ObjectType: 'S', Name: "ins"},
+			&pgproto3.Sync{},
+		},
+		{&pgproto3.Query{String: "BEGIN"}},
+		with(runCheck, insert(1)),
+		with(insert(2)),
+		{&pgproto3.Query{String: "ROLLBACK"}},
+		// An error first: the rest of the batch, hidden statement
+		// included, is skipped.
+		{&pgproto3.Query{String: "BEGIN"}},
+		with(runCheck),
+		with([]pgproto3.FrontendMessage{&pgproto3.Parse{Name: "bad", Query: "SELEC 1"}}, insert(3)),
+		{&pgproto3.Query{String: "ROLLBACK"}},
+		{&pgproto3.Query{String: "BEGIN"}},
+		with(runCheck, insert(4)),
+		{&pgproto3.Query{String: "ROLLBACK"}},
+		// The simple protocol.
+		{&pgproto3.Query{String: "BEGIN"}},
+		{&pgproto3.Query{String: fmt.Sprintf("SELECT id FROM %s WHERE room = 5 AND day = 7", tb)}},
+		{&pgproto3.Query{String: fmt.Sprintf("INSERT INTO %s (id, room, day) VALUES (5, 5, 7) RETURNING id", tb)}},
+		{&pgproto3.Query{String: fmt.Sprintf("INSERT INTO %s (id, room, day) VALUES (6, 5, 7)", tb)}},
+		{&pgproto3.Query{String: "ROLLBACK"}},
+	}
+	direct := hijack(t, "", 0)
+	var want [][]string
+	for _, step := range steps {
+		want = append(want, exchange(t, direct, step...))
+	}
+	through := hijack(t, "127.0.0.1", h.port)
+	for i, step := range steps {
+		got := exchange(t, through, step...)
+		if fmt.Sprint(got) != fmt.Sprint(want[i]) {
+			t.Fatalf("step %d: replies differ\nthrough the proxy:\n%v\ndirectly:\n%v", i, got, want[i])
+		}
+	}
+	if n := h.px.Stats().Desyncs; n != 0 {
+		t.Fatalf("%d desyncs", n)
+	}
+	// The INSERTs really went through the hidden statement.
+	got := exchange(t, through, &pgproto3.Query{String: "SELECT name FROM pg_prepared_statements ORDER BY name"})
+	if !strings.Contains(fmt.Sprint(got), checkStmt) {
+		t.Fatalf("no %s prepared: %v", checkStmt, got)
 	}
 }
