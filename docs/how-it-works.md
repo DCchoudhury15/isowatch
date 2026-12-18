@@ -133,6 +133,8 @@ INSERT INTO booking (room, day) VALUES ($1, $2)
 
 An empty result has no row to carry a snapshot. So IsoWatch keeps the transaction's last few reads by condition, and when the transaction inserts into the same table, it adds those conditions, checked on `new.*`, and `pg_current_snapshot()` to the `INSERT`'s `RETURNING`. A new row that matches is the check's own row, and the `INSERT`'s snapshot stands in for the check's. It was taken later, so a transaction it shows as still running was also running when the check ran: the link is still proven. The fix in the alert is a unique index or an exclusion constraint over the checked columns, since nothing was overwritten.
 
+`SELECT EXISTS (SELECT 1 FROM booking WHERE ...)` always returns one row, so like a count it carries its own list (at most one row, as `EXISTS` stops at the first) and its own snapshot. The proxy does all of this too, sending the `INSERT` through a hidden prepared statement of its own when the app uses the extended protocol.
+
 ## 5c. A count over a join
 
 Gitea also keeps the number of closed issues of each label in the label row, counted with a join:

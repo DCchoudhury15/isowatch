@@ -68,6 +68,8 @@ These tests found two real bugs during development, both now fixed and covered b
 | `SELECT count(*) ...`, starts spread over 4 ms | 100 | 90 | **90** |
 | `count(*)` after `pg_advisory_xact_lock(room)` | 100 | 0 | **0** |
 
+Through the proxy, with a `count(*)` check, in 100 rounds of 8: every double-booked round was reported in pgx's default mode (100 of 100), in `exec` mode (100 of 100) and in the simple protocol (100 of 100).
+
 The 3 rounds missed with spread starts are the case in [Limitations](limitations.md#check-then-insert): when one booking commits between the other's check and its insert, the second INSERT's snapshot can no longer prove that its check missed the first booking. No round with one booking was ever reported. (The test in the repo runs 30 rounds of the first two and the locked case.)
 
 ## 4. Does protection stop the losses?

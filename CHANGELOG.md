@@ -36,10 +36,18 @@ collector image are released together with the same version. See
   followed by an `INSERT` into the same table, is now followed. The
   `INSERT` also returns, for each condition the transaction read on that
   table, whether its new row matches, and its snapshot, so two transactions
-  that both book the same room are reported as a write skew. pgx and
-  `database/sql`; not yet through the proxy. `rewrite.CheckOf`,
+  that both book the same room are reported as a write skew. pgx,
+  `database/sql` and the proxy (in the extended protocol through a hidden
+  prepared statement, `__isowatch_check`, prepared again for every such
+  `INSERT`). `rewrite.CheckOf`,
   `rewrite.WithChecks`, `Plan.Insert`, `Plan.MayCheck` and `Plan.Checks` are
   new.
+- `SELECT EXISTS (SELECT ... FROM t WHERE ...)` is tracked as a read by
+  condition, with at most one of the rows it found and its snapshot, like
+  an aggregate. Before, it was not tracked at all.
+- `CanCheck`, `Monitor.CheckConds`, `Monitor.CheckPlan`, `CheckFrom` and
+  `Recorder.Checks` let a program that sends statements itself, like the
+  proxy, use checks.
 - A row inserted after a savepoint that is then rolled back is no longer
   kept as a read by condition's own row (also for `NOT EXISTS`). No other
   transaction could see it, so no read missed it.
