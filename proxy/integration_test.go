@@ -60,8 +60,8 @@ type harness struct {
 }
 
 // newHarness creates the tables (name -> columns) and starts a proxy that
-// watches them.
-func newHarness(t *testing.T, tables map[string]string) *harness {
+// watches them. opts change the proxy's Config before it starts.
+func newHarness(t *testing.T, tables map[string]string, opts ...func(*Config)) *harness {
 	t.Helper()
 	dsn := testDSN(t)
 	ctx := context.Background()
@@ -98,11 +98,15 @@ func newHarness(t *testing.T, tables map[string]string) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.px, err = New(Config{
+	pcfg := Config{
 		Upstream: net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.Port))),
 		Monitor:  h.mon,
 		Logger:   slog.New(slog.NewTextHandler(testLog{t}, &slog.HandlerOptions{Level: slog.LevelWarn})),
-	})
+	}
+	for _, o := range opts {
+		o(&pcfg)
+	}
+	h.px, err = New(pcfg)
 	if err != nil {
 		t.Fatal(err)
 	}

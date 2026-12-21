@@ -10,6 +10,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -42,6 +44,11 @@ type options struct {
 	otlpInsecure                bool
 	keys, httpAddr, source      string
 	showVersion                 bool
+
+	tlsCert, tlsKey       string // TLS for clients
+	tlsRequire            bool
+	upSSLMode, upRootCert string // TLS to PostgreSQL
+	upCert, upKey         string
 }
 
 // env returns the environment variable, or def.
@@ -73,6 +80,13 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&o.keys, "keys", env("ISOWATCH_KEYS", "hash"), `"hash" stores a hash of primary keys, "raw" the values (ISOWATCH_KEYS)`)
 	fs.StringVar(&o.source, "source", env("ISOWATCH_SOURCE", ""), "name of this PostgreSQL cluster; default: its system identifier. Set it when clusters are copies of each other (ISOWATCH_SOURCE)")
 	fs.StringVar(&o.httpAddr, "http", env("ISOWATCH_HTTP", ""), "address for /coverage and /stats, like :9187; off when empty (ISOWATCH_HTTP)")
+	fs.StringVar(&o.tlsCert, "tls-cert", env("ISOWATCH_TLS_CERT", ""), "certificate file (PEM) for clients that connect with TLS; read again when it changes (ISOWATCH_TLS_CERT)")
+	fs.StringVar(&o.tlsKey, "tls-key", env("ISOWATCH_TLS_KEY", ""), "key file (PEM) for -tls-cert (ISOWATCH_TLS_KEY)")
+	fs.BoolVar(&o.tlsRequire, "tls-require", envBool("ISOWATCH_TLS_REQUIRE"), "refuse clients that connect without TLS (ISOWATCH_TLS_REQUIRE)")
+	fs.StringVar(&o.upSSLMode, "upstream-sslmode", env("ISOWATCH_UPSTREAM_SSLMODE", "disable"), "TLS to PostgreSQL, as libpq's sslmode: disable, prefer, require, verify-ca or verify-full (ISOWATCH_UPSTREAM_SSLMODE)")
+	fs.StringVar(&o.upRootCert, "upstream-sslrootcert", env("ISOWATCH_UPSTREAM_SSLROOTCERT", ""), "CA file (PEM) for verify-ca and verify-full; default: the system's CAs (ISOWATCH_UPSTREAM_SSLROOTCERT)")
+	fs.StringVar(&o.upCert, "upstream-sslcert", env("ISOWATCH_UPSTREAM_SSLCERT", ""), "client certificate file (PEM) for PostgreSQL, if it asks for one (ISOWATCH_UPSTREAM_SSLCERT)")
+	fs.StringVar(&o.upKey, "upstream-sslkey", env("ISOWATCH_UPSTREAM_SSLKEY", ""), "key file (PEM) for -upstream-sslcert (ISOWATCH_UPSTREAM_SSLKEY)")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -93,8 +107,86 @@ func parseFlags(args []string) (options, error) {
 		return o, fmt.Errorf("-group-by must be transaction or trace, not %q", o.groupBy)
 	case o.keys != "hash" && o.keys != "raw":
 		return o, fmt.Errorf("-keys must be hash or raw, not %q", o.keys)
+	case (o.tlsCert == "") != (o.tlsKey == ""):
+		return o, errors.New("-tls-cert and -tls-key go together")
+	case o.tlsRequire && o.tlsCert == "":
+		return o, errors.New("-tls-require needs -tls-cert and -tls-key")
+	case (o.upCert == "") != (o.upKey == ""):
+		return o, errors.New("-upstream-sslcert and -upstream-sslkey go together")
+	}
+	switch o.upSSLMode {
+	case "disable", "prefer", "require", "verify-ca", "verify-full":
+	default:
+		return o, fmt.Errorf("-upstream-sslmode must be disable, prefer, require, verify-ca or verify-full, not %q", o.upSSLMode)
+	}
+	if o.upSSLMode == "disable" && (o.upRootCert != "" || o.upCert != "") {
+		return o, errors.New("-upstream-sslrootcert and -upstream-sslcert need an -upstream-sslmode other than disable")
 	}
 	return o, nil
+}
+
+// clientTLS is the TLS config for clients, nil without -tls-cert.
+func clientTLS(o options) (*tls.Config, error) {
+	if o.tlsCert == "" {
+		return nil, nil
+	}
+	kp, err := proxy.LoadKeyPair(o.tlsCert, o.tlsKey)
+	if err != nil {
+		return nil, fmt.Errorf("-tls-cert: %w", err)
+	}
+	return &tls.Config{GetCertificate: kp.GetCertificate}, nil
+}
+
+// upstreamTLS is the TLS config to PostgreSQL for -upstream-sslmode, nil for
+// disable. fallback: connect without TLS when PostgreSQL does not offer it.
+// As in libpq, require with a CA file checks the certificate like
+// verify-ca, and require and prefer check nothing otherwise.
+func upstreamTLS(o options) (cfg *tls.Config, fallback bool, err error) {
+	mode := o.upSSLMode
+	if mode == "disable" {
+		return nil, false, nil
+	}
+	if mode == "require" && o.upRootCert != "" {
+		mode = "verify-ca"
+	}
+	cfg = &tls.Config{}
+	if o.upRootCert != "" {
+		pem, err := os.ReadFile(o.upRootCert)
+		if err != nil {
+			return nil, false, fmt.Errorf("-upstream-sslrootcert: %w", err)
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, false, fmt.Errorf("-upstream-sslrootcert: no certificate in %s", o.upRootCert)
+		}
+	}
+	if o.upCert != "" {
+		cert, err := tls.LoadX509KeyPair(o.upCert, o.upKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("-upstream-sslcert: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	switch mode {
+	case "prefer", "require":
+		cfg.InsecureSkipVerify = true
+	case "verify-ca":
+		// Check the chain but not the host name.
+		roots := cfg.RootCAs
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("the database sent no certificate")
+			}
+			inter := x509.NewCertPool()
+			for _, c := range cs.PeerCertificates[1:] {
+				inter.AddCert(c)
+			}
+			_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter})
+			return err
+		}
+	}
+	return cfg, mode == "prefer", nil
 }
 
 func split(s string) []string {
@@ -186,11 +278,23 @@ func run(o options, log *slog.Logger) error {
 	}
 	defer mon.Close()
 
+	ctls, err := clientTLS(o)
+	if err != nil {
+		return err
+	}
+	utls, fallback, err := upstreamTLS(o)
+	if err != nil {
+		return err
+	}
 	px, err := proxy.New(proxy.Config{
-		Upstream:   o.upstream,
-		Monitor:    mon,
-		SearchPath: searchPath,
-		Logger:     log,
+		Upstream:            o.upstream,
+		Monitor:             mon,
+		SearchPath:          searchPath,
+		Logger:              log,
+		ClientTLS:           ctls,
+		RequireTLS:          o.tlsRequire,
+		UpstreamTLS:         utls,
+		UpstreamTLSFallback: fallback,
 	})
 	if err != nil {
 		return err
@@ -209,7 +313,8 @@ func run(o options, log *slog.Logger) error {
 		}
 	}
 	log.Info("isowatch-proxy started", "version", version, "listen", ln.Addr().String(),
-		"upstream", o.upstream, "tables", strings.Join(mon.Tables(), ","), "sink", o.sink)
+		"upstream", o.upstream, "tables", strings.Join(mon.Tables(), ","), "sink", o.sink,
+		"client_tls", tlsState(ctls != nil, o.tlsRequire), "upstream_sslmode", o.upSSLMode)
 
 	if o.httpAddr != "" {
 		mux := http.NewServeMux()
@@ -251,6 +356,16 @@ func run(o options, log *slog.Logger) error {
 		_ = flush(fctx)
 	}
 	return nil
+}
+
+func tlsState(on, required bool) string {
+	switch {
+	case required:
+		return "required"
+	case on:
+		return "offered"
+	}
+	return "off"
 }
 
 func logAnomaly(log *slog.Logger, a checker.Anomaly) {

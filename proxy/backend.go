@@ -345,6 +345,9 @@ func (c *conn) control(info *stmtInfo, tag string) {
 // together, and undoes what the client side changed for them.
 func (c *conn) serverError(body []byte) error {
 	c.tx.failed = true
+	if !c.started && c.bothTLS {
+		body = withChannelBindingHint(body)
+	}
 	return c.send('E', body)
 }
 

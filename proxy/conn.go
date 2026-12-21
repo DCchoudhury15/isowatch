@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -76,7 +77,11 @@ type entry struct {
 // client).
 type conn struct {
 	p      *Proxy
-	client net.Conn
+	client net.Conn // the TCP connection; closing it ends a TLS session on it too
+	cs     net.Conn // what the client side reads and writes: client, or TLS on it
+	// bothTLS: TLS from the client and to PostgreSQL, so SCRAM channel
+	// binding can only work if both use the same certificate.
+	bothTLS bool
 
 	mu        sync.Mutex
 	server    net.Conn
@@ -128,17 +133,18 @@ func (c *conn) close() {
 
 func (c *conn) serve() {
 	defer c.close()
+	c.cs = c.client
 	c.cr = newReader(c.client)
 	pkt, err := c.readStartup()
 	if err != nil {
 		return
 	}
 	code := binary.BigEndian.Uint32(pkt[4:8])
-	server, err := net.DialTimeout("tcp", c.p.cfg.Upstream, c.p.cfg.DialTimeout)
+	server, err := c.p.dialUpstream()
 	if err != nil {
 		c.p.log.Warn("isowatch proxy: cannot reach the database", "upstream", c.p.cfg.Upstream, "err", err)
 		if code != codeCancelRequest {
-			w := bufio.NewWriter(c.client)
+			w := bufio.NewWriter(c.cs)
 			_ = writeMsg(w, 'E', errorResponse("FATAL", "08006", "isowatch proxy: cannot reach the database"))
 			_ = w.Flush()
 		}
@@ -147,6 +153,8 @@ func (c *conn) serve() {
 	c.mu.Lock()
 	c.server = server
 	c.mu.Unlock()
+	_, upTLS := server.(*tls.Conn)
+	c.bothTLS = upTLS && c.cs != c.client
 	if code == codeCancelRequest {
 		_, _ = server.Write(pkt)
 		// PostgreSQL closes the connection after reading the request.
@@ -163,7 +171,7 @@ func (c *conn) serve() {
 	c.stmts = map[string]*stmtInfo{}
 	c.portals = map[string]*portal{}
 	c.sr = newReader(server)
-	c.cw = bufio.NewWriterSize(c.client, 64<<10)
+	c.cw = bufio.NewWriterSize(c.cs, 64<<10)
 	c.sw = bufio.NewWriterSize(server, 64<<10)
 	if _, err := c.sw.Write(pkt); err != nil {
 		return
@@ -179,21 +187,62 @@ func (c *conn) serve() {
 	}
 }
 
-// readStartup reads the first packet. It answers SSL and GSS encryption
-// requests with "N" (not supported), so the client continues without
-// encryption or gives up, depending on its settings.
+// readStartup reads the first packet: a StartupMessage or a CancelRequest.
+// An SSLRequest gets "S" and a TLS handshake when ClientTLS is set, else
+// "N"; a GSSENCRequest gets "N". The client then goes on (over TLS, or
+// without encryption) or gives up, depending on its settings.
 func (c *conn) readStartup() ([]byte, error) {
+	secure := false
 	for {
+		if !secure && c.p.serverTLS != nil {
+			first, err := c.cr.r.Peek(1)
+			if err != nil {
+				return nil, err
+			}
+			if first[0] == tlsRecordHandshake {
+				if err := c.startTLS(true); err != nil {
+					return nil, err
+				}
+				secure = true
+				continue
+			}
+		}
 		pkt, err := c.cr.startup()
 		if err != nil {
 			return nil, err
 		}
 		switch binary.BigEndian.Uint32(pkt[4:8]) {
 		case codeSSLRequest, codeGSSENCRequest:
-			if _, err := c.client.Write([]byte{'N'}); err != nil {
+			if secure {
+				return nil, errSecondRequest
+			}
+			if binary.BigEndian.Uint32(pkt[4:8]) == codeGSSENCRequest || c.p.serverTLS == nil {
+				if _, err := c.client.Write([]byte{'N'}); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			// Bytes sent before the handshake would be read as if they
+			// came over TLS (CVE-2021-23214 in PostgreSQL).
+			if c.cr.r.Buffered() > 0 {
+				return nil, errDataAfterSSLRequest
+			}
+			if _, err := c.client.Write([]byte{'S'}); err != nil {
 				return nil, err
 			}
+			if err := c.startTLS(false); err != nil {
+				return nil, err
+			}
+			secure = true
 			continue
+		case codeCancelRequest:
+			return pkt, nil
+		}
+		if !secure && c.p.cfg.RequireTLS {
+			w := bufio.NewWriter(c.client)
+			_ = writeMsg(w, 'E', errorResponse("FATAL", "28000", "isowatch proxy: TLS is required"))
+			_ = w.Flush()
+			return nil, errors.New("isowatch proxy: client without TLS")
 		}
 		return pkt, nil
 	}

@@ -10,13 +10,16 @@
 // loses track of the protocol, it closes the connection rather than send
 // the app wrong data.
 //
-// Limitations: clients must connect without TLS (the proxy answers "no" to
-// SSLRequest and GSSENCRequest), and each client connection gets its own
-// server connection.
+// TLS: with Config.ClientTLS the proxy accepts TLS from clients, and with
+// Config.UpstreamTLS it uses TLS to PostgreSQL (see tls.go). GSS encryption
+// is not offered.
+//
+// Limitation: each client connection gets its own server connection.
 package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
@@ -44,8 +47,28 @@ type Config struct {
 	SearchPath string
 	// Logger receives connection problems. Default: none.
 	Logger *slog.Logger
-	// DialTimeout limits connecting to Upstream. Default: 10s.
+	// DialTimeout limits connecting to Upstream and each TLS handshake.
+	// Default: 10s.
 	DialTimeout time.Duration
+
+	// ClientTLS, when set, lets clients connect with TLS: the proxy
+	// answers an SSLRequest with "S", and also accepts direct TLS
+	// (PostgreSQL 17 clients with sslnegotiation=direct). It needs a
+	// certificate (Certificates or GetCertificate, see LoadKeyPair). The
+	// ALPN protocol "postgresql" and TLS 1.2 or newer are added if missing.
+	ClientTLS *tls.Config
+	// RequireTLS refuses clients that start without TLS, with the error
+	// 28000 (like a hostssl-only pg_hba.conf). Cancel requests, which
+	// carry no data, are still accepted without TLS. Needs ClientTLS.
+	RequireTLS bool
+
+	// UpstreamTLS, when set, makes the proxy use TLS to PostgreSQL. A
+	// ServerName is taken from Upstream when empty, so the certificate is
+	// checked against that host unless InsecureSkipVerify is set.
+	UpstreamTLS *tls.Config
+	// UpstreamTLSFallback connects without TLS when PostgreSQL does not
+	// offer it (libpq's sslmode=prefer). Default: such a connection fails.
+	UpstreamTLSFallback bool
 }
 
 // Stats are running counters for a Proxy.
@@ -61,6 +84,10 @@ type Stats struct {
 type Proxy struct {
 	cfg Config
 	log *slog.Logger
+
+	serverTLS   *tls.Config // for clients, from Config.ClientTLS
+	upstreamTLS *tls.Config // to PostgreSQL, from Config.UpstreamTLS
+	certOnce    sync.Once   // compare the two certificates once
 
 	mu        sync.Mutex
 	listeners map[net.Listener]struct{}
@@ -82,6 +109,13 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.Monitor == nil {
 		return nil, errors.New("isowatch proxy: Config.Monitor is required")
 	}
+	if cfg.RequireTLS && cfg.ClientTLS == nil {
+		return nil, errors.New("isowatch proxy: Config.RequireTLS needs Config.ClientTLS")
+	}
+	if cfg.ClientTLS != nil && len(cfg.ClientTLS.Certificates) == 0 && cfg.ClientTLS.GetCertificate == nil &&
+		cfg.ClientTLS.GetConfigForClient == nil {
+		return nil, errors.New("isowatch proxy: Config.ClientTLS has no certificate")
+	}
 	if cfg.SearchPath == "" {
 		cfg.SearchPath = `"$user", public`
 	}
@@ -92,13 +126,20 @@ func New(cfg Config) (*Proxy, error) {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Proxy{
+	p := &Proxy{
 		cfg:       cfg,
 		log:       log,
 		listeners: map[net.Listener]struct{}{},
 		conns:     map[*conn]struct{}{},
 		ctls:      map[string]control{},
-	}, nil
+	}
+	if cfg.ClientTLS != nil {
+		p.serverTLS = serverTLS(cfg.ClientTLS)
+	}
+	if cfg.UpstreamTLS != nil {
+		p.upstreamTLS = clientTLS(cfg.UpstreamTLS, cfg.Upstream)
+	}
+	return p, nil
 }
 
 // ErrClosed is returned by Serve after Close.
