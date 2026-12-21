@@ -242,6 +242,19 @@ collector image are released together with the same version. See
   (`-sink otlp`). `/stats` and `/coverage` show what it saw; with
   `-sink otlp`, `/stats` also shows sent, dropped and failed spans.
   It does not start when its `-http` address is taken.
+- Proxy TLS. Apps can connect with TLS (`-tls-cert`, `-tls-key`, also
+  PostgreSQL 17's direct TLS with the ALPN protocol `postgresql`), and
+  `-tls-require` refuses apps without it (error 28000). The certificate is
+  read again when its files change. To PostgreSQL, `-upstream-sslmode`
+  (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`) works like
+  libpq's, with `-upstream-sslrootcert` and a client certificate
+  (`-upstream-sslcert`, `-upstream-sslkey`); cancel requests go the same
+  way. Bytes sent after an SSLRequest and before the handshake close the
+  connection (as PostgreSQL does since CVE-2021-23214). With TLS on both
+  sides, SCRAM channel binding only works when the proxy uses PostgreSQL's
+  own certificate: the proxy warns once at start when it does not, and adds
+  a hint to the login error (see docs/proxy.md). Library: `Config.ClientTLS`,
+  `RequireTLS`, `UpstreamTLS`, `UpstreamTLSFallback` and `LoadKeyPair`.
 - `capture.Recorder` (with `Monitor.Plan` and `Monitor.CountUntracked`)
   records transactions for programs that run the SQL themselves, like the
   proxy.

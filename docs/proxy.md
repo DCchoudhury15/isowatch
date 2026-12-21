@@ -53,6 +53,11 @@ Then point your app at the proxy, for example `postgres://app@proxy-host:6432/ap
 | `-keys` | `ISOWATCH_KEYS` | `hash` (default) stores a hash of primary keys, `raw` the values. |
 | `-source` | `ISOWATCH_SOURCE` | Name of this PostgreSQL cluster. Default: its system identifier. Set it when two clusters are physical copies of each other and send to one collector. |
 | `-http` | `ISOWATCH_HTTP` | Serves `/stats` and `/coverage` (see below). Off when empty. The proxy does not start when this address is taken. |
+| `-tls-cert`, `-tls-key` | `ISOWATCH_TLS_CERT`, `ISOWATCH_TLS_KEY` | Certificate and key (PEM files) for apps that connect with TLS. See [TLS](#tls). |
+| `-tls-require` | `ISOWATCH_TLS_REQUIRE` | Refuse apps that connect without TLS. |
+| `-upstream-sslmode` | `ISOWATCH_UPSTREAM_SSLMODE` | TLS to PostgreSQL, with libpq's names: `disable` (default), `prefer`, `require`, `verify-ca`, `verify-full`. |
+| `-upstream-sslrootcert` | `ISOWATCH_UPSTREAM_SSLROOTCERT` | CA file for `verify-ca` and `verify-full`. Default: the system's CAs. |
+| `-upstream-sslcert`, `-upstream-sslkey` | `ISOWATCH_UPSTREAM_SSLCERT`, `ISOWATCH_UPSTREAM_SSLKEY` | A client certificate for PostgreSQL, if it asks for one. |
 
 With `-sink log`, one proxy checks the transactions of every app that connects to it. If you run several proxies, or also use the Go library somewhere, use `-sink otlp` and one collector, so one checker sees everything.
 
@@ -83,6 +88,23 @@ How to turn the comments on:
 
 Without comments, everything still works. Transactions just have no name and no trace.
 
+## TLS
+
+The proxy can use TLS on both sides.
+
+**Between the app and the proxy.** Give the proxy a certificate and key with `-tls-cert` and `-tls-key`. Apps then connect as they would to PostgreSQL with TLS: `sslmode=require`, `verify-ca` or `verify-full` (the certificate must name the host the app connects to), and also PostgreSQL 17's `sslnegotiation=direct`. The proxy reads the files again when they change, so a renewed certificate (for example from cert-manager) is used for new connections without a restart. With `-tls-require`, an app that connects without TLS gets the error 28000, as from a PostgreSQL that only allows `hostssl`. Without `-tls-cert`, the proxy answers "no" to the TLS request, as before: an app with `sslmode=prefer` (the default of libpq and pgx) continues without TLS, and one with `sslmode=require` fails.
+
+**Between the proxy and PostgreSQL.** `-upstream-sslmode` works like libpq's `sslmode`. `require` encrypts and checks nothing (with `-upstream-sslrootcert` it checks the CA, as in libpq). `verify-ca` checks that a CA you trust signed the certificate. `verify-full` also checks that the certificate names the host in `-upstream`. `prefer` falls back to no TLS when the server does not offer it. Cancel requests go the same way. The `-dsn` connection is separate: set `sslmode` in it too.
+
+**SCRAM channel binding.** With TLS on both sides, logins with SCRAM fail by default, with `SCRAM channel binding check failed`. libpq and pgx tie a SCRAM login to the certificate they see when the connection uses TLS (`channel_binding=prefer`). They see the proxy's certificate, PostgreSQL checks its own, and the two do not match. That check exists to catch a server in the middle, which is what a proxy that ends TLS is. The proxy cannot change the login to make it pass, because the binding is signed with the password. There are two ways out:
+
+* Give the proxy PostgreSQL's own certificate and key (`-tls-cert` and `-tls-key` set to the files of `ssl_cert_file` and `ssl_key_file`). The certificate must then also name the proxy's host for `verify-full`. Channel binding works, even with `channel_binding=require`.
+* Or connect with `channel_binding=disable`. The login is still SCRAM, and the connection is still encrypted.
+
+The proxy logs a warning at its first TLS connection to PostgreSQL when its certificate is not PostgreSQL's, and adds a hint with these two ways to the error the app gets. With TLS on one side only, or with password methods other than SCRAM, there is nothing to do.
+
+Tested with PostgreSQL 18.6 set to accept only TLS logins, the proxy in `verify-full` to it and requiring TLS from apps, and 20 `psql` clients racing on one row: 182 updates lost in the database, 182 counted by the proxy, no errors.
+
 ## What it follows
 
 * **Both protocols.** The simple query protocol (psql, many drivers for plain statements) and the extended protocol (prepared statements, with named and unnamed statements and portals, `Describe`, row limits, binary and text result formats, and pipelining).
@@ -94,7 +116,7 @@ Without comments, everything still works. Transactions just have no name and no 
 
 ## What is not supported yet
 
-* **TLS between the app and the proxy.** The proxy answers "no" to the TLS request, so a client with `sslmode=prefer` (the default of libpq and pgx) continues without TLS, and one with `sslmode=require` fails to connect. Run the proxy next to your app or database on a private network. The proxy connects to PostgreSQL without TLS too.
+* **GSS encryption** (`gssencmode`). The proxy answers "no", so a client with `gssencmode=prefer` continues with TLS or without encryption. GSSAPI logins inside TLS pass through.
 * **Connection pooling.** Each app connection gets its own PostgreSQL connection. Put the proxy between your app and PgBouncer, or between PgBouncer and PostgreSQL.
 * **Several statements in one string** (like `UPDATE a ...; UPDATE b ...`) are forwarded untracked, and the transaction they run in is not reported, because the proxy cannot follow it statement by statement. Some drivers send batches this way, for example pgx in simple protocol mode.
 * **Protection.** The proxy does not switch transactions to SERIALIZABLE or retry them. The Go library and the collector do. Use the anomaly reports to fix the code.
