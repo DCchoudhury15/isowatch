@@ -43,7 +43,7 @@ done:
 			return "", nil, nil, fmt.Errorf("rewrite query failed: %w", err)
 		}
 	}
-	p := m.plan(sql)
+	p := m.planOn(conn, sql)
 	if len(lead) > 0 {
 		args = append(lead, args...)
 	}

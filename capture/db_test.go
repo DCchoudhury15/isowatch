@@ -3,6 +3,7 @@ package capture
 import (
 	"context"
 	crand "crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/DCchoudhury15/isowatch/checker"
@@ -516,5 +518,85 @@ func TestTxQueryOnWriteWithoutReturning(t *testing.T) {
 	}
 	if len(got) != 1 || len(got[0].Writes) != 2 {
 		t.Fatalf("both writes must still be recorded, got %+v", got)
+	}
+}
+
+// TestPanicInDo: a web server recovers when a handler panics. The
+// transaction must be rolled back and its connection given back, or the
+// pool runs dry and the locks stay.
+func TestPanicInDo(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	tb := table(t, pool, "id int PRIMARY KEY, v int")
+	if _, err := pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 0)", tb)); err != nil {
+		t.Fatal(err)
+	}
+	sink := &txns{}
+	m, err := New(ctx, pool, Config{Tables: []string{tb}, Sink: sink})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := fmt.Sprintf("UPDATE %s SET v = v + 1 WHERE id = 1", tb)
+	bug := func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, update); err != nil {
+			t.Error(err)
+		}
+		panic("bug in the app")
+	}
+	cfg, err := pgxpool.ParseConfig(testDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1
+	one, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(one.Close)
+	db := sql.OpenDB(m.WrapConnector(stdlib.GetConnector(*cfg.ConnConfig)))
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	for _, tc := range []struct {
+		name string
+		do   func()
+		next func(context.Context) error // needs the same, only connection
+	}{
+		{"Monitor.Do", func() { _ = m.Do(ctx, one, pgx.TxOptions{}, bug) }, one.Ping},
+		{"DB.Do", func() { _ = m.Wrap(one).Do(ctx, pgx.TxOptions{}, bug) }, one.Ping},
+		{"Monitor.DoSQL", func() {
+			_ = m.DoSQL(ctx, db, nil, func(tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, update); err != nil {
+					t.Error(err)
+				}
+				panic("bug in the app")
+			})
+		}, db.PingContext},
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != "bug in the app" {
+					t.Errorf("%s: the panic should go on to the caller, got %v", tc.name, r)
+				}
+			}()
+			tc.do()
+		}()
+		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if err := tc.next(wait); err != nil {
+			t.Errorf("%s: the connection did not come back: %v", tc.name, err)
+		}
+		var v int
+		if err := pool.QueryRow(wait, update+" RETURNING v").Scan(&v); err != nil {
+			t.Fatalf("%s: the transaction still holds its lock: %v", tc.name, err)
+		}
+		cancel()
+		if v != 1 {
+			t.Errorf("%s: v = %d, want 1: the update should be rolled back", tc.name, v)
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf("UPDATE %s SET v = 0", tb)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := sink.all(); len(got) != 0 {
+		t.Errorf("transactions that were rolled back are reported: %+v", got)
 	}
 }

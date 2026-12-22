@@ -135,6 +135,13 @@ type Monitor struct {
 	maxReads   int    // Config.MaxReads with the default applied; -1 is no limit
 	readsCut   atomic.Int64
 
+	// The search_path the tables were found with, and the schema named like
+	// the Monitor's role, if there is one (see path.go).
+	searchPath, ownSchema string
+	paths                 smallCache[bool] // what SamePath said
+	pathPlans             *rewrite.Cache   // plans of PlanQualified
+	pathLog               sync.Once
+
 	plans *rewrite.Cache
 	// Conditions of SELECTs and INSERTs with checks added (see check.go).
 	checkOfs   smallCache[[]rewrite.Pred]
@@ -189,16 +196,19 @@ const columnsSQL = `coalesce((SELECT array_agg(a.attname::text ORDER BY a.attnum
                  FROM pg_attribute a
                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '{}'::text[])`
 
-// serverInfoSQL reads the version, the default isolation level and whether
-// the role may call pg_control_system(). systemIDSQL is only run when it
-// may: PostgreSQL checks that permission when a query starts, even inside a
-// CASE branch that is never taken, and an error would abort the caller's
-// transaction if db is one.
+// serverInfoSQL reads the version, the default isolation level, whether the
+// role may call pg_control_system(), and what a name without a schema means
+// (see path.go). systemIDSQL is only run when the role may call that
+// function: PostgreSQL checks the permission when a query starts, even
+// inside a CASE branch that is never taken, and an error would abort the
+// caller's transaction if db is one.
 const (
 	serverInfoSQL = `
 SELECT current_setting('server_version_num')::int,
        current_setting('default_transaction_isolation'),
-       has_function_privilege('pg_control_system()', 'execute')`
+       has_function_privilege('pg_control_system()', 'execute'),
+       current_setting('search_path'),
+       coalesce((SELECT nspname::text FROM pg_namespace WHERE nspname = current_user), '')`
 	systemIDSQL = `SELECT system_identifier::text FROM pg_control_system()`
 )
 
@@ -211,9 +221,9 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 		return nil, errors.New("isowatch: Config.Tables is empty")
 	}
 	var version int
-	var iso, sysID string
+	var iso, sysID, searchPath, ownSchema string
 	var canReadID bool
-	err := db.QueryRow(ctx, serverInfoSQL).Scan(&version, &iso, &canReadID)
+	err := db.QueryRow(ctx, serverInfoSQL).Scan(&version, &iso, &canReadID, &searchPath, &ownSchema)
 	if err != nil {
 		return nil, fmt.Errorf("isowatch: reading server settings: %w", err)
 	}
@@ -231,6 +241,10 @@ func New(ctx context.Context, db Querier, cfg Config) (*Monitor, error) {
 		defaultIso: iso,
 		source:     cfg.Source,
 		maxReads:   cfg.MaxReads,
+		searchPath: searchPath,
+		ownSchema:  ownSchema,
+		paths:      smallCache[bool]{size: planCacheSize},
+		pathPlans:  rewrite.NewCache(planCacheSize),
 		plans:      rewrite.NewCache(planCacheSize),
 		checkOfs:   smallCache[[]rewrite.Pred]{size: planCacheSize},
 		checkPlans: smallCache[*rewrite.Plan]{size: planCacheSize / 4},

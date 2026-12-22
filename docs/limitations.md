@@ -30,7 +30,7 @@ Because of that rule, everything below can make IsoWatch **miss** an anomaly. No
 | Statements sent through `tx.Raw()` | By design |
 | A table alias named `old` or `new` on a write | It would clash with `RETURNING old.x` |
 | Queries that use custom result formats (`pgx.QueryResultFormats`) | The formats would not cover the hidden columns |
-| Unqualified table names that resolve to a different table on your `search_path` | Only names that resolve to the watched table are matched; otherwise use `schema.table` |
+| Table names without a schema, on a connection with another `search_path` than the one IsoWatch read the tables with | The name can mean another table there, for example with one schema per tenant. `schema.table` is always tracked |
 
 ## Anomalies it cannot see yet
 
@@ -158,6 +158,16 @@ Not followed: rows added to the other table (a new issue that joins an existing 
 * Retried transactions run your function again. Do not send emails, charge cards or call other services inside it before the commit.
 * On very hot rows, protection means waiting and retries. In the tests (16 workers on one row) it was about 1 to 2 retries per transaction. `Do` retries a protected transaction up to `Config.MaxRetries` times (20 by default), waiting a little longer each time (up to 64 ms, with jitter). In a worst case test, 16 workers updating one row with no pause, 1 of 5,120 protected transactions still failed after 20 retries and returned PostgreSQL's error 40001 to the caller. Raise `MaxRetries` if your rows are that hot; a longer wait between retries did not help and made the slowest transactions up to 4 times slower.
 * Without a `ProtectionStore`, protection lives in memory: a restart forgets it, and each replica only protects what its own checker saw. With a store, every replica reads the same list and it survives restarts (see [Running in production](production.md#2-share-protection-across-replicas)).
+
+## Names that change their meaning
+
+IsoWatch knows the `search_path` of every connection, because PostgreSQL 18 reports each change. In three rare cases a table name without a schema means another table and PostgreSQL does not say so. IsoWatch then rewrites the statement for the watched table. If the other table does not have the same key columns, the statement fails with `column ... does not exist`; if it does, its rows are recorded under the watched table's name.
+
+* **A temporary table with the name of a watched table.** PostgreSQL looks at temporary tables first.
+* **`SET ROLE`** to a role that has a schema named like itself, with `"$user"` in the `search_path` (it is there by default).
+* **A function that changes `search_path` inside**, sent through the proxy in one batch with the statements that depend on it. When the function runs in a round trip of its own, or the SQL itself says `search_path` or `set_config`, IsoWatch follows it.
+
+If your app does one of these, write the schema in the SQL (`public.accounts`), or leave that table out with `ExcludeTables` (`-exclude` in the proxy).
 
 ## Things to know
 

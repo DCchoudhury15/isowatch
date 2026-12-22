@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"regexp"
 
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/trace"
@@ -81,8 +82,8 @@ func doSQLOnce(ctx context.Context, db *sql.DB, opts *sql.TxOptions, fn func(*sq
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }() // also when fn panics, see doOnce
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -195,6 +196,9 @@ type sqlConn struct {
 	// which statements belong together, and a wrong guess could invent an
 	// anomaly.
 	off bool
+	// For drivers that do not tell the connection's search_path: whether it
+	// is known, and whether it is not the Monitor's (see otherPath).
+	pathKnown, pathOther bool
 }
 
 var (
@@ -209,9 +213,11 @@ var (
 	_ driver.Validator          = (*sqlConn)(nil)
 )
 
-// plan decides how to run query on this connection.
-func (c *sqlConn) plan(query string) *rewrite.Plan {
+// plan decides how to run query on this connection. It is called right
+// before a statement runs, and when one is prepared.
+func (c *sqlConn) plan(ctx context.Context, query string) *rewrite.Plan {
 	if c.off {
+		c.pathKnown = false
 		return c.m.unchangedPlan(query, "transaction control sent as SQL on this connection")
 	}
 	p := c.m.Plan(query)
@@ -222,7 +228,81 @@ func (c *sqlConn) plan(query string) *rewrite.Plan {
 		}
 		return c.m.unchangedPlan(query, "transaction control sent as SQL on this connection")
 	}
+	if tracks(p) && c.otherPath(ctx) {
+		p = c.m.PlanQualified(query)
+	}
+	c.notePath(query, p)
 	return p
+}
+
+// otherPath reports whether the connection has another search_path than the
+// Monitor's (see path.go). pgx's driver knows the path. With other drivers
+// PostgreSQL is asked, once per connection and again after a statement that
+// may have changed it.
+func (c *sqlConn) otherPath(ctx context.Context) bool {
+	if x, ok := c.inner.(pgxConn); ok {
+		return c.m.otherPath(x.Conn())
+	}
+	if !c.pathKnown {
+		path, err := c.showPath(ctx)
+		if err != nil {
+			return true // not sure, for example in a transaction that failed
+		}
+		c.pathKnown, c.pathOther = true, !c.m.SamePath(path)
+	}
+	return c.pathOther
+}
+
+// pgxConn is a connection of pgx's database/sql driver.
+type pgxConn interface{ Conn() *pgx.Conn }
+
+// changesPath finds statements that may change search_path. It may find too
+// many: PostgreSQL is then only asked once more.
+var changesPath = regexp.MustCompile(`(?i)search_path|set_config|\b(reset|discard)\b`)
+
+// notePath is called when a statement is about to run. Afterwards the path
+// has to be read again if the statement may change it. A SET in a
+// transaction can also be undone when the transaction ends, or when it
+// rolls back to a savepoint.
+func (c *sqlConn) notePath(query string, p *rewrite.Plan) {
+	if _, ok := c.inner.(pgxConn); ok {
+		return
+	}
+	if changesPath.MatchString(query) {
+		c.pathKnown = false
+		if c.tx != nil {
+			c.tx.path = true
+		}
+	}
+	if p.Kind == rewrite.RollbackTo && c.tx != nil && c.tx.path {
+		c.pathKnown = false
+	}
+}
+
+func (c *sqlConn) showPath(ctx context.Context) (string, error) {
+	const show = "SHOW search_path"
+	var rows driver.Rows
+	err := driver.ErrSkip
+	if q, ok := c.inner.(driver.QueryerContext); ok {
+		rows, err = q.QueryContext(ctx, show, nil)
+	}
+	if errors.Is(err, driver.ErrSkip) {
+		st, perr := c.prepareInner(ctx, show)
+		if perr != nil {
+			return "", perr
+		}
+		defer st.Close()
+		rows, err = stmtQuery(ctx, st, nil)
+	}
+	if err != nil {
+		return "", err
+	}
+	v := make([]driver.Value, 1)
+	err = rows.Next(v)
+	if cerr := rows.Close(); err == nil {
+		err = cerr
+	}
+	return string(hiddenText(v)[0]), err
 }
 
 // recorder returns where a tracked statement is recorded: the open
@@ -264,22 +344,19 @@ func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
 }
 
 func (c *sqlConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	p := c.plan(query)
-	run := query
-	if tracks(p) {
-		run = p.SQL
-	}
-	var st driver.Stmt
-	var err error
-	if pc, ok := c.inner.(driver.ConnPrepareContext); ok {
-		st, err = pc.PrepareContext(ctx, run)
-	} else {
-		st, err = c.inner.Prepare(run)
-	}
+	p := c.plan(ctx, query)
+	st, err := c.prepareInner(ctx, p.SQL)
 	if err != nil {
 		return nil, err
 	}
 	return &sqlStmt{c: c, inner: st, query: query, plan: p}, nil
+}
+
+func (c *sqlConn) prepareInner(ctx context.Context, query string) (driver.Stmt, error) {
+	if pc, ok := c.inner.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, query)
+	}
+	return c.inner.Prepare(query)
 }
 
 func (c *sqlConn) Close() error { return c.inner.Close() }
@@ -327,7 +404,7 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	p := c.plan(query)
+	p := c.plan(ctx, query)
 	q, canQuery := c.inner.(driver.QueryerContext)
 	if tracks(p) && !canQuery {
 		// database/sql then prepares the statement, and sqlStmt tracks it.
@@ -361,7 +438,7 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 	if !ok {
 		return nil, driver.ErrSkip // database/sql prepares it instead
 	}
-	p := c.plan(query)
+	p := c.plan(ctx, query)
 	if !tracks(p) {
 		if p.Kind == rewrite.Untracked {
 			c.m.CountUntracked(p)
@@ -475,6 +552,7 @@ type sqlTx struct {
 	inner driver.Tx
 	ctx   context.Context // from BeginTx: its span becomes the parent
 	rec   *Recorder       // nil when this transaction is not tracked
+	path  bool            // it may have changed search_path (see notePath)
 }
 
 // Commit commits. Only a commit PostgreSQL confirmed is reported. (Both pgx
@@ -482,7 +560,7 @@ type sqlTx struct {
 // transaction had failed.)
 func (t *sqlTx) Commit() error {
 	err := t.inner.Commit()
-	t.c.tx = nil
+	t.end()
 	if err == nil && t.rec != nil {
 		t.rec.Commit(t.ctx)
 	}
@@ -490,8 +568,15 @@ func (t *sqlTx) Commit() error {
 }
 
 func (t *sqlTx) Rollback() error {
-	t.c.tx = nil
+	t.end()
 	return t.inner.Rollback()
+}
+
+func (t *sqlTx) end() {
+	t.c.tx = nil
+	if t.path {
+		t.c.pathKnown = false
+	}
 }
 
 // --- prepared statement -------------------------------------------------------
@@ -520,11 +605,28 @@ func (s *sqlStmt) Query(args []driver.Value) (driver.Rows, error) {
 	return s.QueryContext(context.Background(), named(args))
 }
 
+// replan prepares the statement again if the connection needs another plan
+// now than when it was prepared: with another search_path (see path.go), or
+// because it is not tracked any more.
+func (s *sqlStmt) replan(ctx context.Context) error {
+	p := s.c.plan(ctx, s.query)
+	if p.SQL != s.plan.SQL {
+		st, err := s.c.prepareInner(ctx, p.SQL)
+		if err != nil {
+			return err
+		}
+		_ = s.inner.Close()
+		s.inner = st
+	}
+	s.plan = p
+	return nil
+}
+
 func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	// The connection may have stopped tracking since the statement was
-	// prepared. Then the statement (prepared with the rewritten SQL) still
-	// runs, but nothing is recorded.
-	if !tracks(s.plan) || s.c.off {
+	if err := s.replan(ctx); err != nil {
+		return nil, err
+	}
+	if !tracks(s.plan) {
 		if s.plan.Kind == rewrite.Untracked {
 			s.c.m.CountUntracked(s.plan)
 		}
@@ -544,6 +646,9 @@ func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 }
 
 func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if err := s.replan(ctx); err != nil {
+		return nil, err
+	}
 	if !tracks(s.plan) {
 		if s.plan.Kind == rewrite.Untracked {
 			s.c.m.CountUntracked(s.plan)
@@ -553,14 +658,6 @@ func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 			return rows, err
 		}
 		return &afterRows{Rows: rows, done: func() { s.c.after(s.plan) }}, nil
-	}
-	if s.c.off {
-		// Prepared with hidden columns: still remove them, record nothing.
-		rows, err := stmtQuery(ctx, s.inner, args)
-		if err != nil {
-			return nil, err
-		}
-		return &sqlRows{inner: rows, plan: s.plan}, nil
 	}
 	return s.c.trackPrepared(ctx, s.query, s.plan, args, func() (driver.Rows, error) {
 		return stmtQuery(ctx, s.inner, args)
@@ -626,7 +723,7 @@ func values(args []driver.NamedValue) ([]driver.Value, error) {
 // sqlRows hides the columns IsoWatch added and records their values.
 type sqlRows struct {
 	inner driver.Rows
-	rec   *Recorder // nil: remove the hidden columns but record nothing
+	rec   *Recorder
 	plan  *rewrite.Plan
 	s     Stmt
 	auto  bool // a one-statement transaction: commit it on Close
@@ -671,9 +768,7 @@ func (r *sqlRows) Next(dest []driver.Value) error {
 		if n < 0 {
 			continue // not our shape: record nothing, show nothing
 		}
-		if r.rec != nil {
-			r.rec.Row(r.plan, r.s, hiddenText(r.buf[n:]))
-		}
+		r.rec.Row(r.plan, r.s, hiddenText(r.buf[n:]))
 		if r.plan.Kind == rewrite.Write && n == 0 {
 			// A write without its own RETURNING returns no rows. These
 			// exist only because of our hidden RETURNING columns.
@@ -693,7 +788,7 @@ func (r *sqlRows) Close() error {
 	}
 	r.closed = true
 	err := r.inner.Close()
-	if r.auto && r.rec != nil && !r.failed && err == nil {
+	if r.auto && !r.failed && err == nil {
 		r.rec.Commit(r.ctx)
 	}
 	return err

@@ -42,7 +42,8 @@ func (m *Monitor) NewRecorder() *Recorder {
 	}}
 }
 
-// Plan returns how to run one SQL statement. Plans are cached.
+// Plan returns how to run one SQL statement. Plans are cached. On a
+// connection with another search_path (see SamePath), use PlanQualified.
 func (m *Monitor) Plan(sql string) *rewrite.Plan { return m.plan(sql) }
 
 // CountUntracked counts a statement that was run unchanged, for Stats and

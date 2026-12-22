@@ -38,7 +38,7 @@ func (r fakeRow) Scan(dest ...any) error {
 
 func (fakeServer) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, "server_version_num") {
-		return fakeRow{180000, "read committed", true}
+		return fakeRow{180000, "read committed", true, `"$user", public`, ""}
 	}
 	if strings.Contains(sql, "pg_control_system") {
 		return fakeRow{"7712774237395902507"}

@@ -117,7 +117,8 @@ func (m *Monitor) Begin(ctx context.Context, db TxStarter, opts pgx.TxOptions, o
 	return t, nil
 }
 
-// Do runs fn in a transaction and commits it, or rolls back if fn fails.
+// Do runs fn in a transaction and commits it, or rolls back if fn fails or
+// panics.
 //
 // If the transaction's name is protected, it runs at SERIALIZABLE and Do
 // retries it when PostgreSQL rejects it with a serialization failure
@@ -147,8 +148,11 @@ func (m *Monitor) doOnce(ctx context.Context, db TxStarter, opts pgx.TxOptions, 
 	if err != nil {
 		return err
 	}
+	// Also when fn panics. A web server recovers from that, and without the
+	// rollback the connection would never go back to the pool, with its
+	// transaction open and holding locks. After a commit this does nothing.
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback(ctx)
 		return err
 	}
 	return tx.Commit(ctx)
