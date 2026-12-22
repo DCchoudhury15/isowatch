@@ -5,7 +5,7 @@
 #   docker compose run --rm load -safe                   # send fixed traffic
 #   docker compose run --rm load -auto                   # buggy traffic, protected by IsoWatch
 #   open http://localhost:16686                          # see the anomalies in Jaeger
-#   docker compose down                                  # stop
+#   docker compose down -v                               # stop, and remove the demo's data
 services:
   postgres:
     image: postgres:18

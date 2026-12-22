@@ -19,7 +19,7 @@ The collector is pure Go and needs none of this.
 ## The library
 
 ```bash
-go get github.com/DCchoudhury15/isowatch@latest
+go get github.com/DCchoudhury15/isowatch/capture@latest
 ```
 
 Then follow [Using it in your app](../README.md#using-it-in-your-app), or [Adding IsoWatch to an existing app](adopting.md) to change as little code as possible.

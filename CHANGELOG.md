@@ -13,44 +13,9 @@ collector image are released together with the same version. See
 
 ## [Unreleased]
 
-### Changed
+## [0.1.0] - 2026-12-22
 
-- Faster planning of statements with values written into the SQL (the simple
-  query protocol, drivers that interpolate values, SQL built with `Sprintf`).
-  Statements that differ only in their constants share one plan of their
-  shape, from the second time the shape is seen and only after it is checked
-  against a full plan. Planning such a statement takes about 1 microsecond
-  instead of 48. Through the proxy in pgx simple protocol mode, a read and
-  update transaction went from 1,193 to 693 microseconds with one client.
-- Proxy: sqlcommenter comments are cut out with IsoWatch's own SQL reader
-  instead of PostgreSQL's scanner: 0.4 instead of 5.4 microseconds per
-  statement. It is checked against PostgreSQL's scanner by a fuzz test.
-- `rewrite.Cache.Plan` and `rewrite.SplitComments` are new.
-- A condition with a cast to a simple type (`room = $1::int`) is now a read
-  by condition, as the limitations page already said. Before, any cast made
-  IsoWatch drop the condition and keep only the rows.
-- The alert for a cycle of reads by condition that only missed new rows (a
-  double booking) suggests a unique index or an exclusion constraint instead
-  of a relative update.
-- Check, then insert: a `SELECT` (or `count(*)`) that finds nothing,
-  followed by an `INSERT` into the same table, is now followed. The
-  `INSERT` also returns, for each condition the transaction read on that
-  table, whether its new row matches, and its snapshot, so two transactions
-  that both book the same room are reported as a write skew. pgx,
-  `database/sql` and the proxy (in the extended protocol through a hidden
-  prepared statement, `__isowatch_check`, prepared again for every such
-  `INSERT`). `rewrite.CheckOf`,
-  `rewrite.WithChecks`, `Plan.Insert`, `Plan.MayCheck` and `Plan.Checks` are
-  new.
-- `SELECT EXISTS (SELECT ... FROM t WHERE ...)` is tracked as a read by
-  condition, with at most one of the rows it found and its snapshot, like
-  an aggregate. Before, it was not tracked at all.
-- `CanCheck`, `Monitor.CheckConds`, `Monitor.CheckPlan`, `CheckFrom` and
-  `Recorder.Checks` let a program that sends statements itself, like the
-  proxy, use checks.
-- A row inserted after a savepoint that is then rolled back is no longer
-  kept as a read by condition's own row (also for `NOT EXISTS`). No other
-  transaction could see it, so no read missed it.
+The first release.
 
 ### Added
 
@@ -193,6 +158,32 @@ collector image are released together with the same version. See
   in. The end is kept in the table's `expires_at` column, so every replica
   stops at the same time. A table made earlier gets the column on first use
   when the app owns it, and works as before when it does not.
+- Check, then insert: a `SELECT` (or `count(*)`) that finds nothing, followed
+  by an `INSERT` into the same table. The `INSERT` also returns, for each
+  condition the transaction read on that table, whether its new row matches,
+  and its snapshot, so two transactions that both book the same room are
+  reported as a write skew. The alert suggests a unique index or an exclusion
+  constraint. Works with pgx, `database/sql` and the proxy. `CanCheck`,
+  `Monitor.CheckConds`, `Monitor.CheckPlan`, `CheckFrom` and
+  `Recorder.Checks` let a program that sends statements itself use it.
+- `SELECT EXISTS (SELECT ... FROM t WHERE ...)` is tracked as a read by
+  condition, with at most one of the rows it found and its snapshot, like an
+  aggregate.
+- Statements with values written into the SQL (the simple query protocol,
+  drivers that interpolate values, SQL built with `Sprintf`) share one plan
+  of their shape, from the second time the shape is seen and only after it is
+  checked against a full plan. Planning one takes about 1 microsecond instead
+  of 48.
+- `search_path`: on a connection with another `search_path` than the one the
+  watched tables were found with (one schema per tenant, for example), a
+  name without a schema can mean another table. Only tables named with their
+  schema are tracked there, and the coverage report lists the other
+  statements. `public` and `"$user", public` are the same path unless the
+  Monitor's role has a schema of its own. `Monitor.SamePath` and
+  `Monitor.PlanQualified` do this for a program that sends statements
+  itself. With `database/sql` drivers other than pgx's, IsoWatch asks with
+  `SHOW search_path`, once per connection and again after a statement that
+  can change it.
 - `isowatchtest`: fails `go test` with a readable report when IsoWatch sees an
   anomaly, unless the test expects it (`ExpectAnomaly`). `Concurrently` runs a
   function many times at once so races really happen.
@@ -255,6 +246,15 @@ collector image are released together with the same version. See
   own certificate: the proxy warns once at start when it does not, and adds
   a hint to the login error (see docs/proxy.md). Library: `Config.ClientTLS`,
   `RequireTLS`, `UpstreamTLS`, `UpstreamTLSFallback` and `LoadKeyPair`.
+- The proxy works with PgBouncer on either side of it, in session and in
+  transaction pooling (see [the docs](docs/proxy.md#with-pgbouncer)).
+- One bad connection does not hurt the others: when the proxy has no file
+  descriptors left it waits for some to close, a client that sends nothing is
+  dropped after a minute, and an internal error ends only the connection that
+  ran into it.
+- sqlcommenter comments are cut out with IsoWatch's own SQL reader, in 0.4
+  microseconds per statement. A fuzz test checks it against PostgreSQL's
+  scanner.
 - `capture.Recorder` (with `Monitor.Plan` and `Monitor.CountUntracked`)
   records transactions for programs that run the SQL themselves, like the
   proxy.
@@ -279,4 +279,24 @@ collector image are released together with the same version. See
   [testing](docs/testing.md), [production](docs/production.md),
   [the collector](docs/collector.md), [metrics and alerts](docs/alerts.md).
 
-[Unreleased]: https://github.com/DCchoudhury15/isowatch/commits/main
+### Fixed
+
+For people who used `main` before this release:
+
+- Proxy: when an app was killed or its network went away, its PostgreSQL
+  session stayed open, with its transaction and its locks. The proxy now
+  passes the end of the connection on, so PostgreSQL rolls back at once.
+- Library: when a function given to `Do` or `DoSQL` panicked and the app
+  recovered (as web servers do), the connection never went back to the pool
+  and its transaction stayed open. Now it is rolled back first.
+- Proxy: running out of file descriptors stopped the proxy, and with it every
+  open connection.
+- `search_path`: a statement that named a watched table without its schema
+  could fail with "column does not exist" after `SET LOCAL search_path` in
+  the library, or after `set_config` or a `DO` block in the same batch
+  through the proxy. A prepared statement used once on another path was not
+  tracked again, or was lost when it could not be prepared there.
+- Proxy: `Config.SearchPath` is gone. The Monitor knows its own path.
+
+[Unreleased]: https://github.com/DCchoudhury15/isowatch/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/DCchoudhury15/isowatch/releases/tag/v0.1.0

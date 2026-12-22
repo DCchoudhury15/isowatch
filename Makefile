@@ -21,8 +21,10 @@ db: ## Start PostgreSQL 18 in Docker for tests and the demo
 	docker run -d --name isowatch-pg -e POSTGRES_PASSWORD=postgres -p $(PG_PORT):5432 postgres:18
 
 db-stop: ## Stop and remove the test database
-	docker rm -f isowatch-pg
+	docker rm -f -v isowatch-pg
 
+# With ISOWATCH_TEST_PGBOUNCER=/usr/sbin/pgbouncer, the proxy tests also run
+# with PgBouncer on either side of the proxy.
 test-db: ## All tests, including real PostgreSQL ones (run "make db" first)
 	ISOWATCH_TEST_DSN=$(TEST_DSN) go test -race -count=1 ./...
 	cd processor/isowatchprocessor && ISOWATCH_TEST_DSN=$(TEST_DSN) go test -race -count=1 ./...
@@ -48,7 +50,7 @@ demo-load: ## Send buggy traffic to the demo (use MODE=-safe or MODE=-auto)
 	docker compose run --rm load $(MODE)
 
 demo-down: ## Stop the Docker demo
-	docker compose down
+	docker compose down -v
 
 clean: ## Remove build output
 	rm -rf collector/build collector/.builder.yaml build

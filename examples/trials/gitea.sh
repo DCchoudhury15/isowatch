@@ -48,7 +48,7 @@ up)
 		# creates them first, connected directly.
 		if ! has_tables "$DB"; then
 			run_gitea "$PG_PORT"
-			docker rm -f "$NAME" >/dev/null
+			docker rm -f -v "$NAME" >/dev/null
 		fi
 		start_proxy "$DB" "$PROXY_PORT" "$HTTP_PORT" "$WORK/proxy.log" "$WORK/proxy.pid"
 		run_gitea "$PROXY_PORT"
@@ -90,7 +90,7 @@ report)
 	proxy_report "$HTTP_PORT" "$WORK/proxy.log"
 	;;
 down)
-	docker rm -f "$NAME" >/dev/null 2>&1 || true
+	docker rm -f -v "$NAME" >/dev/null 2>&1 || true
 	stop_proxy "$WORK/proxy.pid"
 	echo "stopped; data stays in $WORK and in the $DB database"
 	;;

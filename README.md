@@ -116,7 +116,7 @@ The database lost 183 deposits, and IsoWatch counted exactly 183. The fixed code
 ## Using it in your app
 
 ```bash
-go get github.com/DCchoudhury15/isowatch@latest
+go get github.com/DCchoudhury15/isowatch/capture@latest
 ```
 
 You need PostgreSQL 18+, pgx v5 or `database/sql` (GORM, sqlx, lib/pq), and cgo with a C compiler (IsoWatch parses SQL with the real PostgreSQL parser). See [Installing](docs/install.md).

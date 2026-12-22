@@ -195,7 +195,7 @@ jobs:
             echo
             echo "Proxy image: \`docker pull $PROXY_IMAGE:$version\`"
             echo
-            echo "Go library: \`go get github.com/DCchoudhury15/isowatch@$GITHUB_REF_NAME\`"
+            echo "Go library: \`go get github.com/DCchoudhury15/isowatch/capture@$GITHUB_REF_NAME\`"
             echo
             echo "Collector processor: \`github.com/DCchoudhury15/isowatch/processor/isowatchprocessor $GITHUB_REF_NAME\`"
           } >> notes.md
@@ -244,7 +244,9 @@ jobs:
           	fmt.Println(capture.Config{}.Tables, isowatchprocessor.NewFactory().Type())
           }
           EOF
-          go get "github.com/DCchoudhury15/isowatch@$GITHUB_REF_NAME" \
+          # The package, not only the module: "go get" of a module without a
+          # package at its root leaves go.sum without what the build needs.
+          go get "github.com/DCchoudhury15/isowatch/capture@$GITHUB_REF_NAME" \
             "github.com/DCchoudhury15/isowatch/processor/isowatchprocessor@$GITHUB_REF_NAME"
           go build ./...
           go list -m github.com/DCchoudhury15/isowatch github.com/DCchoudhury15/isowatch/processor/isowatchprocessor

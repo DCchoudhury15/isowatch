@@ -69,7 +69,7 @@ report)
 	proxy_report "$HTTP_PORT" "$WORK/proxy.log"
 	;;
 down)
-	docker rm -f "$NAME" >/dev/null 2>&1 || true
+	docker rm -f -v "$NAME" >/dev/null 2>&1 || true
 	stop_proxy "$WORK/proxy.pid"
 	echo "stopped; the $DB database stays"
 	;;

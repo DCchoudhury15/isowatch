@@ -101,3 +101,19 @@ jobs:
           ./collector/build/isowatch-collector validate --config docker/collector-config.yaml
       - name: Alert rules
         run: make test-alerts
+
+  images:
+    name: Images build for amd64 and arm64
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [collector, proxy]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      # A release pushes these images after the tests. Building them here
+      # finds a broken build before anything is published.
+      - run: |
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --output type=cacheonly -f docker/${{ matrix.image }}.Dockerfile .
