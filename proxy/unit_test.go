@@ -146,6 +146,10 @@ func TestClassify(t *testing.T) {
 		{"SET search_path = tenant, public", control{searchPath: true}},
 		{"RESET search_path", control{searchPath: true}},
 		{"SET work_mem = '64MB'", control{}},
+		{"SELECT set_config('search_path', $1, true)", control{searchPath: true}},
+		{"select Set_Config($1, $2, true) from tenants where id = $3", control{searchPath: true}},
+		{"DO $$ BEGIN SET LOCAL search_path = tenant; END $$", control{searchPath: true}},
+		{"UPDATE users SET reset_token = NULL WHERE id = $1", control{}},
 	}
 	for _, c := range cases {
 		if got := classify(c.sql, false); !reflect.DeepEqual(got, c.want) {

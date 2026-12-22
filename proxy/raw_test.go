@@ -39,6 +39,12 @@ func hijack(t *testing.T, host string, port uint16) *pgconn.HijackedConn {
 // encoded, so two runs can be compared byte for byte.
 func exchange(t *testing.T, hc *pgconn.HijackedConn, msgs ...pgproto3.FrontendMessage) []string {
 	t.Helper()
+	return exchangeWith(t, hc, func(pgproto3.BackendMessage) {}, msgs...)
+}
+
+// exchangeWith is exchange that calls edit on every reply first.
+func exchangeWith(t *testing.T, hc *pgconn.HijackedConn, edit func(pgproto3.BackendMessage), msgs ...pgproto3.FrontendMessage) []string {
+	t.Helper()
 	for _, m := range msgs {
 		hc.Frontend.Send(m)
 	}
@@ -52,6 +58,7 @@ func exchange(t *testing.T, hc *pgconn.HijackedConn, msgs ...pgproto3.FrontendMe
 		if err != nil {
 			t.Fatalf("after %d replies %v: %v", len(out), out, err)
 		}
+		edit(m)
 		b, err := m.Encode(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -233,5 +240,68 @@ func TestCheckThenInsertSameMessagesAsDirect(t *testing.T) {
 	got := exchange(t, through, &pgproto3.Query{String: "SELECT name FROM pg_prepared_statements ORDER BY name"})
 	if !strings.Contains(fmt.Sprint(got), checkStmt) {
 		t.Fatalf("no %s prepared: %v", checkStmt, got)
+	}
+}
+
+// A prepared statement and a changing search_path, at the level of protocol
+// messages: every reply through the proxy is the same as directly. The
+// statement keeps working after it was used where it cannot be prepared.
+func TestSearchPathSameMessagesAsDirect(t *testing.T) {
+	tb := tableName("px_rawpath")
+	h := newHarness(t, map[string]string{tb: "id int PRIMARY KEY, v int"})
+	schema := h.otherSchema(tb)
+	type step = []pgproto3.FrontendMessage
+	sql := func(s string) step { return step{&pgproto3.Query{String: s}} }
+	var (
+		prepare  = step{&pgproto3.Parse{Name: "s1", Query: fmt.Sprintf("SELECT v FROM %s WHERE v > 0", tb)}, &pgproto3.Sync{}}
+		use      = step{&pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{}}
+		describe = step{&pgproto3.Describe{ObjectType: 'S', Name: "s1"}, &pgproto3.Sync{}}
+		tenant   = "SET search_path = " + schema
+	)
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		reads int // on the watched table, in transactions that committed
+	}{
+		{"there and back", []step{prepare, use, sql(tenant), use, sql("RESET search_path"), use}, 2},
+		{"prepared on the other path", []step{sql(tenant), prepare, use, sql("RESET search_path"), use}, 1},
+		{"no such table there", []step{prepare, use, sql("SET search_path = nosuchschema"), use, use, sql("RESET search_path"), use, use}, 3},
+		{"first used in a failed transaction", []step{prepare, use, sql(tenant), sql("BEGIN"), sql("SELECT 1/0"), use, sql("ROLLBACK"), use, sql("RESET search_path"), use}, 2},
+		{"described first", []step{prepare, use, sql(tenant), describe, use, sql("RESET search_path"), describe, use}, 2},
+		{"an error before it in the batch", []step{prepare, use, sql(tenant),
+			{&pgproto3.Parse{Query: "SELECT 1/0"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{}},
+			use, sql("RESET search_path"), use}, 2},
+		// COMMIT puts the session's path back before PostgreSQL reports it.
+		{"a commit in the batch", []step{prepare, sql(tenant), use, sql("BEGIN"), sql("SET LOCAL search_path = public"), use,
+			{&pgproto3.Parse{Query: "COMMIT"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{}}}, 1},
+		{"a rollback to a savepoint in the batch", []step{prepare, sql("BEGIN"), sql(tenant), sql("SAVEPOINT a"), sql("SET LOCAL search_path = public"), use,
+			{&pgproto3.Parse{Query: "ROLLBACK TO a"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Bind{PreparedStatement: "s1"}, &pgproto3.Execute{}, &pgproto3.Sync{}},
+			sql("COMMIT")}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.reset()
+			direct, through := hijack(t, "", 0), hijack(t, "127.0.0.1", h.port)
+			// A statement that has to be prepared again fails at another
+			// line of PostgreSQL's source, with the same code and message.
+			noLine := func(m pgproto3.BackendMessage) {
+				if e, ok := m.(*pgproto3.ErrorResponse); ok {
+					e.File, e.Line, e.Routine = "", 0, ""
+				}
+			}
+			for i, s := range tc.steps {
+				want, got := exchangeWith(t, direct, noLine, s...), exchangeWith(t, through, noLine, s...)
+				if fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Fatalf("step %d: replies differ\nthrough the proxy:\n%v\ndirectly:\n%v", i, got, want)
+				}
+			}
+			reads := 0
+			txns, _ := h.reported()
+			for _, x := range txns {
+				reads += len(x.Reads)
+			}
+			if reads != tc.reads {
+				t.Fatalf("%d reads recorded, want %d: %+v", reads, tc.reads, txns)
+			}
+		})
 	}
 }

@@ -72,8 +72,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: "**/go.sum"
-      - name: All tests, including real PostgreSQL 18
+      - name: Install PgBouncer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pgbouncer
+          # The tests start their own.
+          sudo systemctl disable --now pgbouncer || true
+      - name: All tests, including real PostgreSQL 18 and PgBouncer
         run: make test-db TEST_DSN=postgres://postgres:postgres@localhost:5432/postgres
+        env:
+          ISOWATCH_TEST_PGBOUNCER: /usr/sbin/pgbouncer
 
   collector:
     name: Collector build

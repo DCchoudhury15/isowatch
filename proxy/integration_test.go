@@ -51,12 +51,13 @@ type harness struct {
 	direct *pgxpool.Pool
 	mon    *capture.Monitor
 	px     *Proxy
-	port   uint16
+	port   uint16 // where apps connect: the proxy, or PgBouncer in front of it
 
 	mu        sync.Mutex
 	txns      []*history.Txn
 	anomalies []checker.Anomaly
 	checker   *capture.CheckerSink
+	desyncs   int64 // connections the test makes the proxy close with an error
 }
 
 // newHarness creates the tables (name -> columns) and starts a proxy that
@@ -106,6 +107,9 @@ func newHarness(t *testing.T, tables map[string]string, opts ...func(*Config)) *
 	for _, o := range opts {
 		o(&pcfg)
 	}
+	if pgBouncerPlace == pgBouncerUpstream {
+		pcfg.Upstream = fmt.Sprintf("127.0.0.1:%d", startPgBouncer(t, pcfg.Upstream))
+	}
 	h.px, err = New(pcfg)
 	if err != nil {
 		t.Fatal(err)
@@ -118,10 +122,15 @@ func newHarness(t *testing.T, tables map[string]string, opts ...func(*Config)) *
 	go func() { _ = h.px.Serve(ln) }()
 	t.Cleanup(func() {
 		h.px.Close()
-		if d := h.px.Stats().Desyncs; d != 0 {
-			t.Errorf("the proxy lost track of the protocol on %d connections", d)
+		if d := h.px.Stats().Desyncs; d != h.desyncs {
+			t.Errorf("the proxy closed %d connections because of an error, want %d", d, h.desyncs)
 		}
 	})
+	if pgBouncerPlace == pgBouncerInFront {
+		// Stopped first (cleanups run last in, first out), so the proxy
+		// does not wait for PgBouncer's connections.
+		h.port = startPgBouncer(t, fmt.Sprintf("127.0.0.1:%d", h.port))
+	}
 	return h
 }
 
@@ -677,9 +686,6 @@ func TestStaleCountThroughProxy(t *testing.T) {
 	}
 }
 
-// A lost update whose write is inside WITH, and a GROUP BY read, through
-// the proxy in every pgx mode: the app gets its own columns only, and the
-// rows written and read reach the checker.
 // Two bookings checked with NOT EXISTS at the same time, through the proxy
 // in every query exec mode: both insert, and each check missed the other's
 // row. The app sees only the command tag.
@@ -776,6 +782,9 @@ func TestMergeThroughProxy(t *testing.T) {
 	}
 }
 
+// A lost update whose write is inside WITH, and a GROUP BY read, through
+// the proxy in every pgx mode: the app gets its own columns only, and the
+// rows written and read reach the checker.
 func TestWithAndGroupByThroughProxy(t *testing.T) {
 	acct := tableName("px_acct")
 	h := newHarness(t, map[string]string{acct: "id int PRIMARY KEY, owner text NOT NULL, balance int NOT NULL"})

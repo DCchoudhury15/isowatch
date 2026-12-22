@@ -38,13 +38,6 @@ type Config struct {
 	// Monitor plans the statements, records the transactions and sends
 	// them to its sink. Required.
 	Monitor *capture.Monitor
-	// SearchPath is the search_path the Monitor read its tables with, as
-	// PostgreSQL reports it (SHOW search_path), for example
-	// `"$user", public`. On a connection whose search_path is different,
-	// table names without a schema may mean other tables, so only
-	// statements that name the schema are tracked there. Empty means the
-	// PostgreSQL default.
-	SearchPath string
 	// Logger receives connection problems. Default: none.
 	Logger *slog.Logger
 	// DialTimeout limits connecting to Upstream and each TLS handshake.
@@ -76,7 +69,8 @@ type Stats struct {
 	Connections int64 // client connections accepted
 	Active      int64 // client connections open now
 	// Desyncs counts connections the proxy closed because a reply from
-	// PostgreSQL did not match what it expected. It should stay 0.
+	// PostgreSQL did not match what it expected, or because of an internal
+	// error. It should stay 0.
 	Desyncs int64
 }
 
@@ -115,9 +109,6 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.ClientTLS != nil && len(cfg.ClientTLS.Certificates) == 0 && cfg.ClientTLS.GetCertificate == nil &&
 		cfg.ClientTLS.GetConfigForClient == nil {
 		return nil, errors.New("isowatch proxy: Config.ClientTLS has no certificate")
-	}
-	if cfg.SearchPath == "" {
-		cfg.SearchPath = `"$user", public`
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 10 * time.Second
@@ -159,6 +150,7 @@ func (p *Proxy) Serve(ln net.Listener) error {
 		delete(p.listeners, ln)
 		p.mu.Unlock()
 	}()
+	var wait time.Duration
 	for {
 		nc, err := ln.Accept()
 		if err != nil {
@@ -168,13 +160,18 @@ func (p *Proxy) Serve(ln net.Listener) error {
 			if closed {
 				return ErrClosed
 			}
+			// Too many open files, for example. The connections that are
+			// open go on, so wait until there is room again, like net/http.
 			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				time.Sleep(10 * time.Millisecond)
+			if errors.As(err, &ne) && ne.Temporary() {
+				wait = min(max(2*wait, 5*time.Millisecond), time.Second)
+				p.log.Warn("isowatch proxy: cannot accept a connection, trying again", "err", err, "in", wait)
+				time.Sleep(wait)
 				continue
 			}
 			return err
 		}
+		wait = 0
 		c := &conn{p: p, client: nc}
 		p.mu.Lock()
 		if p.closed {

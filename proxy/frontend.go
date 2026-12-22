@@ -36,28 +36,29 @@ func (c *conn) prepare(sql string) *stmtInfo {
 	return c.prepareWith(sql, c.otherPath())
 }
 
-// otherPath reports whether the connection's search_path is not the one
-// the Monitor read its tables with, or may be about to change.
+// otherPath reports whether the connection's search_path is not the
+// Monitor's, or may be about to change. A name without a schema can then
+// mean another table, so only names with one are tracked.
 func (c *conn) otherPath() bool {
 	return c.pathPending.Load() > 0 || c.pathOther.Load()
 }
 
-func (c *conn) prepareWith(sql string, qualifiedOnly bool) *stmtInfo {
+func (c *conn) prepareWith(sql string, otherPath bool) *stmtInfo {
 	stripped, comments := splitComments(sql)
-	var plan *rewrite.Plan
-	if qualifiedOnly {
-		plan = c.qualifiedPlan(stripped)
-	} else {
-		plan = c.p.cfg.Monitor.Plan(stripped)
+	mon := c.p.cfg.Monitor
+	info := &stmtInfo{
+		plan:      mon.Plan(stripped),
+		meta:      parseMeta(comments),
+		original:  stripped,
+		comments:  comments,
+		sql:       sql,
+		otherPath: otherPath,
 	}
-	return &stmtInfo{
-		plan:     plan,
-		ctl:      c.p.classifyCached(stripped, plan.Reason == "multiple statements"),
-		meta:     parseMeta(comments),
-		original: stripped,
-		comments: comments,
-		sql:      sql,
+	info.ctl = c.p.classifyCached(stripped, info.plan.Reason == "multiple statements")
+	if otherPath && info.tracked() {
+		info.plan = mon.PlanQualified(stripped)
 	}
+	return info
 }
 
 // sendSQL is the SQL to send for a statement: the rewritten SQL with the
@@ -67,28 +68,6 @@ func (i *stmtInfo) sendSQL(original string) string {
 		return original
 	}
 	return withComments(i.plan.SQL, i.comments)
-}
-
-// qualifiedCatalog only finds tables named with their schema. A connection
-// with a different search_path uses it, because a name without a schema
-// may mean another table there.
-type qualifiedCatalog struct{ cat rewrite.Catalog }
-
-func (q qualifiedCatalog) Lookup(schema, name string) (*rewrite.Table, bool) {
-	if schema == "" {
-		return nil, false
-	}
-	return q.cat.Lookup(schema, name)
-}
-
-func (c *conn) qualifiedPlan(sql string) *rewrite.Plan {
-	if c.qplans == nil {
-		c.qplans = rewrite.NewCache(256)
-	}
-	return c.qplans.Plan(sql, func(sql string) *rewrite.Plan {
-		m := c.p.cfg.Monitor
-		return rewrite.MakeWith(sql, qualifiedCatalog{m}, m.RewriteOptions())
-	})
 }
 
 func (c *conn) query(body []byte) error {
@@ -102,9 +81,8 @@ func (c *conn) query(body []byte) error {
 	pt := &portal{info: info}
 	if info.tracked() && info.plan.Insert {
 		if cp, from, _ := c.checksFor(info, 0, true); cp != info.plan {
-			ci := *info
-			ci.plan = cp
-			info, pt.info, pt.checks = &ci, &ci, from
+			info = info.withPlan(cp)
+			pt.info, pt.checks = info, from
 		}
 	}
 	e := &entry{typ: 'Q', info: info, portal: pt}
@@ -120,13 +98,23 @@ func (c *conn) query(body []byte) error {
 	return writeMsg(c.sw, 'Q', out)
 }
 
+// endsBlock reports whether a statement ends a transaction, or a part of one.
+func (i *stmtInfo) endsBlock() bool {
+	switch i.ctl.kind {
+	case ctlCommit, ctlRollback, ctlPrepare:
+		return true
+	}
+	return i.plan.Kind == rewrite.RollbackTo
+}
+
 // sideEffects applies what a statement does to prepared statements and
 // search_path, as it is sent. Changes are undone if it fails.
 func (c *conn) sideEffects(e *entry, info *stmtInfo) {
 	if info == nil {
 		return
 	}
-	if info.ctl.searchPath {
+	// The end of a transaction, or a rollback to a savepoint, undoes a SET.
+	if info.ctl.searchPath || (c.pathSeen.Load() && info.endsBlock()) {
 		c.pathPending.Add(1)
 		e.pathChange = true
 	}
@@ -185,18 +173,32 @@ func parseBody(name, sql string, params []byte) []byte {
 	return append(out, params...)
 }
 
-// reprepare replaces a tracked prepared statement that was planned for the
-// default search_path. PostgreSQL parses a prepared statement again when
-// search_path changes, so its table names may now mean other tables, and
-// the hidden columns could break it. The proxy closes it and prepares it
-// again with a plan that only tracks names with a schema. The client does
-// not see the replies.
-func (c *conn) reprepare(name string, old *stmtInfo) (*stmtInfo, error) {
-	info := c.prepareWith(old.sql, true)
-	info.params = old.params
-	if info.plan.SQL == old.plan.SQL && info.plan.Kind == old.plan.Kind {
+// stmt returns the prepared statement a Bind or Describe names. PostgreSQL
+// parses a prepared statement again when search_path changed, so its names
+// may now mean other tables, and the hidden columns could break it. So
+// after a change from the Monitor's search_path to another one, or back,
+// the statement is planned again first.
+func (c *conn) stmt(name string) (*stmtInfo, error) {
+	c.stmtMu.Lock()
+	old := c.stmts[name]
+	gone := old != nil && old.gone
+	c.stmtMu.Unlock()
+	other := c.otherPath()
+	if old == nil || old.params == nil || (old.otherPath == other && !gone) {
 		return old, nil
 	}
+	info := c.prepareWith(old.sql, other)
+	info.params = old.params
+	if !gone && info.plan.SQL == old.plan.SQL && info.plan.Kind == old.plan.Kind {
+		old.otherPath = other
+		return old, nil
+	}
+	return info, c.reprepare(name, old, info)
+}
+
+// reprepare closes a prepared statement and prepares it again as info. The
+// client does not see the replies.
+func (c *conn) reprepare(name string, old, info *stmtInfo) error {
 	c.stmtMu.Lock()
 	c.stmts[name] = info
 	c.stmtMu.Unlock()
@@ -204,15 +206,9 @@ func (c *conn) reprepare(name string, old *stmtInfo) (*stmtInfo, error) {
 	c.q.push(&entry{typ: 'P', name: name, info: info, prev: old, internal: true})
 	closeBody := append(append([]byte{'S'}, name...), 0)
 	if err := writeMsg(c.sw, 'C', closeBody); err != nil {
-		return nil, err
+		return err
 	}
-	return info, writeMsg(c.sw, 'P', parseBody(name, info.sendSQL(old.sql), old.params))
-}
-
-func (c *conn) lookupStmt(name string) *stmtInfo {
-	c.stmtMu.Lock()
-	defer c.stmtMu.Unlock()
-	return c.stmts[name]
+	return writeMsg(c.sw, 'P', parseBody(name, info.sendSQL(old.sql), old.params))
 }
 
 func (c *conn) bind(body []byte) error {
@@ -222,12 +218,9 @@ func (c *conn) bind(body []byte) error {
 		c.q.push(&entry{typ: 'B'})
 		return writeMsg(c.sw, 'B', body)
 	}
-	info := c.lookupStmt(stmtName)
-	if info.tracked() && info.params != nil && c.otherPath() {
-		var err error
-		if info, err = c.reprepare(stmtName, info); err != nil {
-			return err
-		}
+	info, err := c.stmt(stmtName)
+	if err != nil {
+		return err
 	}
 	pt := &portal{info: info}
 	if info.tracked() && (capture.NeedsArgs(info.plan) || capture.CanCheck(info.plan) || info.plan.Insert) {
@@ -242,7 +235,7 @@ func (c *conn) bind(body []byte) error {
 			}
 		}
 	}
-	// After reprepare: its Close and Parse go out before this Bind.
+	// After stmt: a Close and Parse it sends go out before this Bind.
 	c.q.push(&entry{typ: 'B'})
 	if len(c.portals) >= 10000 {
 		// Named portals end with their transaction. Clients that never
@@ -270,7 +263,9 @@ func (c *conn) describe(body []byte) error {
 		e.target = body[0]
 		if name, _, err := cstring(body[1:]); err == nil {
 			if e.target == 'S' {
-				e.info = c.lookupStmt(name)
+				if e.info, err = c.stmt(name); err != nil {
+					return err
+				}
 			} else if pt := c.portals[name]; pt != nil {
 				e.info = pt.info
 			}
@@ -299,9 +294,7 @@ func (c *conn) execute(body []byte) error {
 // whose replies the client does not see, then the Bind with the extra
 // values (out).
 func (c *conn) bindChecks(portalName string, pt *portal, info *stmtInfo, cp *rewrite.Plan, from []carried, out []byte) error {
-	ci := *info
-	ci.plan = cp
-	pt.info, pt.checks = &ci, from
+	pt.info, pt.checks = info.withPlan(cp), from
 	if !capture.NeedsArgs(cp) {
 		pt.args, pt.argsOK = nil, false
 	}

@@ -42,7 +42,7 @@ Then point your app at the proxy, for example `postgres://app@proxy-host:6432/ap
 |---|---|---|
 | `-listen` | `ISOWATCH_LISTEN` | Where apps connect. Default `:6432`. |
 | `-upstream` | `ISOWATCH_UPSTREAM` | Your PostgreSQL server, `host:port`. Required. |
-| `-dsn` | `ISOWATCH_DSN` | A connection string the proxy uses once at start, to read the watched tables and the default isolation level. Tables created later are not watched until the proxy restarts, so let the app's migrations run first. Required. |
+| `-dsn` | `ISOWATCH_DSN` | A connection string the proxy uses once at start, to read the watched tables, the default isolation level and the `search_path`. Tables created later are not watched until the proxy restarts, so let the app's migrations run first. If the app's tables are in a schema named like its database user, use that user here too. Required. |
 | `-tables` | `ISOWATCH_TABLES` | Tables to watch, comma separated: `accounts,billing.ledger`. |
 | `-watch-all` | `ISOWATCH_WATCH_ALL` | Watch every table with a primary key instead. |
 | `-exclude` | `ISOWATCH_EXCLUDE` | Never watch these: `schema.table`, `table` or `schema.*`. |
@@ -110,14 +110,29 @@ Tested with PostgreSQL 18.6 set to accept only TLS logins, the proxy in `verify-
 * **Both protocols.** The simple query protocol (psql, many drivers for plain statements) and the extended protocol (prepared statements, with named and unnamed statements and portals, `Describe`, row limits, binary and text result formats, and pipelining).
 * **Transactions.** Statements inside `BEGIN` ... `COMMIT`, statements on their own (each is its own transaction), and pipelines without `BEGIN` (one implicit transaction up to `Sync`). A transaction is reported only when PostgreSQL confirmed the commit: a `ROLLBACK`, a failed `COMMIT`, an error in a statement without `BEGIN`, and `PREPARE TRANSACTION` are not reported. `ROLLBACK TO SAVEPOINT` forgets the writes made after the savepoint.
 * **Isolation level.** From `BEGIN ISOLATION LEVEL ...`, `SET TRANSACTION`, `SET default_transaction_isolation`, `SET SESSION CHARACTERISTICS`, the connection's startup parameters (`options=-c default_transaction_isolation=...`), and otherwise the database default read with `-dsn`.
-* **search_path.** PostgreSQL 18 tells the client its `search_path` whenever it changes, and the proxy listens. On a connection whose `search_path` is not the one the proxy read the tables with, a table name without a schema may mean another table (for example one schema per tenant). There, only statements that name the schema (`public.accounts`) are tracked. Prepared statements made earlier are prepared again for the new path, without the app noticing.
+* **search_path.** PostgreSQL 18 tells the client its `search_path` whenever it changes, and the proxy listens. On a connection whose `search_path` is not the one the proxy read the tables with, a table name without a schema may mean another table (for example one schema per tenant). There, only statements that name the schema (`public.accounts`) are tracked, and `/coverage` lists the others. `public` and the default `"$user", public` are the same path, unless the `-dsn` user has a schema of its own. Prepared statements made earlier are prepared again for the new path, without the app noticing. When the path is back, they are tracked again.
+* **The end of a connection.** When an app closes its connection, is killed, or its network goes away, PostgreSQL ends the session as it does without the proxy: an open transaction is rolled back and its locks are released.
 * **Cancel requests** are passed on to PostgreSQL.
 * **Prepared statements** closed with `Close`, `DEALLOCATE` or `DISCARD ALL`.
+
+## With PgBouncer
+
+The proxy opens one PostgreSQL connection for each app connection. If you use PgBouncer to keep that number small, keep it. The proxy works on both sides of it, in session and in transaction pooling:
+
+* **app, PgBouncer, proxy, PostgreSQL.** Point PgBouncer's `host` and `port` at the proxy. No app changes at all.
+* **app, proxy, PgBouncer, PostgreSQL.** Point the app at the proxy, and `-upstream` at PgBouncer.
+
+Point `-dsn` at PostgreSQL itself in both cases. Things to know:
+
+* In transaction pooling, a driver that uses prepared statements needs `max_prepared_statements` above 0 in PgBouncer (1.21 or newer). That is the same without IsoWatch, and the proxy needs nothing more.
+* PgBouncer refuses connections that set something it does not know at the start, like `options=-c default_transaction_isolation=serializable`. If you tell it to ignore that (`ignore_startup_parameters`) and it stands between the proxy and PostgreSQL, the proxy still sees the setting but PostgreSQL does not. The isolation level in a report is then wrong.
+
+The tests that count anomalies and compare results run with PgBouncer in transaction pooling on both sides too.
 
 ## What is not supported yet
 
 * **GSS encryption** (`gssencmode`). The proxy answers "no", so a client with `gssencmode=prefer` continues with TLS or without encryption. GSSAPI logins inside TLS pass through.
-* **Connection pooling.** Each app connection gets its own PostgreSQL connection. Put the proxy between your app and PgBouncer, or between PgBouncer and PostgreSQL.
+* **Connection pooling.** Each app connection gets its own PostgreSQL connection. Use a pooler next to the proxy, see [With PgBouncer](#with-pgbouncer).
 * **Several statements in one string** (like `UPDATE a ...; UPDATE b ...`) are forwarded untracked, and the transaction they run in is not reported, because the proxy cannot follow it statement by statement. Some drivers send batches this way, for example pgx in simple protocol mode.
 * **Protection.** The proxy does not switch transactions to SERIALIZABLE or retry them. The Go library and the collector do. Use the anomaly reports to fix the code.
 * **Settings changed in ways the proxy cannot see**, like `set_config('default_transaction_isolation', ...)` inside a query, or a default set per role or database with `ALTER ROLE ... SET`. The isolation level shown in a report may then be wrong. Anomalies are still real; only the "unexpected" flag can be wrong.
@@ -126,9 +141,11 @@ Tested with PostgreSQL 18.6 set to accept only TLS logins, the proxy in `verify-
 
 ## Is it safe to put in front of my database?
 
-The proxy follows the IsoWatch rule: when it is not sure, it forwards the message unchanged and does not track it. It removes a column only when the column is one of its own (named `__isowatch_N`) at the end of a row description. If a reply from PostgreSQL ever does not match what the proxy expects, it closes that connection rather than send your app wrong data, logs an error, and counts it in `/stats` as `Desyncs` (it should stay 0). The tests run every scenario above in all five pgx query modes, compare every byte of every reply with a direct connection, and fail if any connection was closed this way.
+The proxy follows the IsoWatch rule: when it is not sure, it forwards the message unchanged and does not track it. It removes a column only when the column is one of its own (named `__isowatch_N`) at the end of a row description. If a reply from PostgreSQL ever does not match what the proxy expects, or a bug makes it fail, it closes that one connection rather than send your app wrong data, logs an error, and counts it in `/stats` as `Desyncs` (it should stay 0). The tests run every scenario above in all five pgx query modes, compare every byte of every reply with a direct connection, and fail if any connection was closed this way.
 
 For a check followed by an insert (see [Limitations](limitations.md#check-then-insert)), the proxy sends the `INSERT` through a prepared statement of its own, `__isowatch_check`. It closes and prepares it again before every such `INSERT`, so a `DISCARD ALL` or an error cannot leave it stale, and your app's prepared statements are never changed.
+
+Each app connection needs two file descriptors in the proxy, one to the app and one to PostgreSQL. When none are left, the open connections go on, and new ones wait until there is room (the log says `cannot accept a connection`). Raise the limit with `ulimit -n`, or `LimitNOFILE` in systemd. A client that connects and sends nothing is dropped after one minute.
 
 It adds one network hop and some parsing. Rewritten statements are cached by their SQL text. Statements that differ only in their values, like `UPDATE accounts SET balance = 17 WHERE id = 42` sent by a driver that writes values into the SQL, share one plan from the second time their shape is seen (see [results, section 6](results.md#6-speed)).
 

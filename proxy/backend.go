@@ -91,7 +91,7 @@ func (c *conn) send(typ byte, body []byte) error { return writeMsg(c.cw, typ, bo
 func (c *conn) pop() *entry {
 	e := c.q.pop()
 	if e != nil && e.pathChange {
-		c.pathPending.Add(-1)
+		c.pathDone++
 	}
 	return e
 }
@@ -104,7 +104,11 @@ func (c *conn) fromServer(typ byte, body []byte) error {
 	case 'S': // ParameterStatus: any time
 		if name, rest, err := cstring(body); err == nil && name == "search_path" {
 			if v, _, err := cstring(rest); err == nil {
-				c.pathOther.Store(v != c.p.cfg.SearchPath)
+				other := !c.p.cfg.Monitor.SamePath(v)
+				c.pathOther.Store(other)
+				if other {
+					c.pathSeen.Store(true)
+				}
 			}
 		}
 		return c.send(typ, body)
@@ -139,6 +143,7 @@ func (c *conn) fromServer(typ byte, body []byte) error {
 		if typ == '3' { // CloseComplete
 			c.pop()
 			if e.internal {
+				c.setGone(e.prev)
 				return nil
 			}
 			return c.send(typ, body)
@@ -384,6 +389,8 @@ func (c *conn) ready(body []byte) error {
 			c.undoDealloc(e)
 		}
 	}
+	c.pathPending.Add(-c.pathDone)
+	c.pathDone = 0
 	switch status {
 	case 'I':
 		// No transaction is open, so the last one has ended. One without
@@ -419,11 +426,23 @@ func (c *conn) queryDone(e *entry) {
 	}
 }
 
+func (c *conn) setGone(i *stmtInfo) {
+	if i == nil {
+		return
+	}
+	c.stmtMu.Lock()
+	i.gone = true
+	c.stmtMu.Unlock()
+}
+
 // undoParse undoes the client side's change to a statement name when
 // PostgreSQL rejected or skipped the Parse.
 func (c *conn) undoParse(e *entry) {
 	if e.info == nil {
 		return
+	}
+	if e.internal {
+		c.setGone(e.info)
 	}
 	c.stmtMu.Lock()
 	defer c.stmtMu.Unlock()

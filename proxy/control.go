@@ -36,7 +36,9 @@ type control struct {
 	deallocAll bool
 	dealloc    []string
 
-	// searchPath is true when the string may change search_path.
+	// searchPath is true when the string may change search_path. That can
+	// also happen inside a statement of any kind, with set_config or in a DO
+	// block, so every string that names one of them counts.
 	searchPath bool
 	// sessionIso is true when a multi statement string may change the
 	// session's isolation level.
@@ -64,6 +66,27 @@ func mayControl(sql string) bool {
 // statement effects from SQL. multi says the string has several
 // statements.
 func classify(sql string, multi bool) control {
+	c := classifySQL(sql, multi)
+	c.searchPath = c.searchPath || mentionsPath(sql)
+	return c
+}
+
+// mentionsPath reports whether sql names search_path or set_config, in any
+// case.
+func mentionsPath(sql string) bool {
+	for i := range len(sql) {
+		if sql[i]|0x20 == 's' && (hasPrefixFold(sql[i:], "search_path") || hasPrefixFold(sql[i:], "set_config")) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func classifySQL(sql string, multi bool) control {
 	if !multi && !mayControl(sql) {
 		return control{}
 	}

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,8 +34,19 @@ import (
 	"github.com/DCchoudhury15/isowatch/proxy"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-var version = "dev"
+// version is set at build time with -ldflags "-X main.version=...". Without
+// that, as in "go install ...@v0.1.0", it is the version of the module.
+var version string
+
+func versionOf(set string, info *debug.BuildInfo) string {
+	if set != "" {
+		return set
+	}
+	if info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return "dev"
+}
 
 type options struct {
 	listen, upstream, dsn       string
@@ -200,6 +212,8 @@ func split(s string) []string {
 }
 
 func main() {
+	info, _ := debug.ReadBuildInfo()
+	version = versionOf(version, info)
 	o, err := parseFlags(os.Args[1:])
 	if errors.Is(err, flag.ErrHelp) {
 		return
@@ -268,10 +282,6 @@ func run(o options, log *slog.Logger) error {
 		Logger:        log,
 		Source:        o.source,
 	})
-	var searchPath string
-	if err == nil {
-		err = conn.QueryRow(ctx, "SHOW search_path").Scan(&searchPath)
-	}
 	conn.Close(context.Background())
 	if err != nil {
 		return err
@@ -289,7 +299,6 @@ func run(o options, log *slog.Logger) error {
 	px, err := proxy.New(proxy.Config{
 		Upstream:            o.upstream,
 		Monitor:             mon,
-		SearchPath:          searchPath,
 		Logger:              log,
 		ClientTLS:           ctls,
 		RequireTLS:          o.tlsRequire,

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -35,5 +36,24 @@ func TestRunFailsWhenHTTPAddressIsTaken(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the proxy kept running with its -http address taken")
+	}
+}
+
+func TestVersion(t *testing.T) {
+	installed := &debug.BuildInfo{Main: debug.Module{Version: "v0.1.0"}}
+	for _, tc := range []struct {
+		set  string
+		info *debug.BuildInfo
+		want string
+	}{
+		{"0.2.0", installed, "0.2.0"}, // make proxy, the image
+		{"", installed, "0.1.0"},      // go install ...@v0.1.0
+		{"", &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, "dev"},
+		{"", &debug.BuildInfo{}, "dev"},
+		{"", nil, "dev"},
+	} {
+		if got := versionOf(tc.set, tc.info); got != tc.want {
+			t.Errorf("set %q, build info %+v: %q, want %q", tc.set, tc.info, got, tc.want)
+		}
 	}
 }

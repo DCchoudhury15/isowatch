@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/DCchoudhury15/isowatch/capture"
 	"github.com/DCchoudhury15/isowatch/capture/rewrite"
@@ -25,6 +27,13 @@ type stmtInfo struct {
 	comments []string // put back after the rewritten SQL
 	sql      string   // the SQL as the client sent it
 	params   []byte   // Parse: the parameter types part of the message
+	// otherPath: planned for a connection with another search_path than the
+	// Monitor's. Only the client side uses it.
+	otherPath bool
+	// gone: the proxy closed it to prepare it again (see reprepare), so
+	// PostgreSQL does not have it. It matters when that Parse then fails and
+	// the name means this statement again. Guarded by conn.stmtMu.
+	gone bool
 }
 
 func (i *stmtInfo) tracked() bool {
@@ -33,6 +42,12 @@ func (i *stmtInfo) tracked() bool {
 	}
 	k := i.plan.Kind
 	return k == rewrite.Read || k == rewrite.AggRead || k == rewrite.Write
+}
+
+// withPlan returns the same statement with another plan.
+func (i *stmtInfo) withPlan(p *rewrite.Plan) *stmtInfo {
+	return &stmtInfo{plan: p, ctl: i.ctl, meta: i.meta, original: i.original,
+		comments: i.comments, sql: i.sql, params: i.params, otherPath: i.otherPath}
 }
 
 // portal is one run of a statement: a Bind (extended protocol) or a Query
@@ -100,17 +115,20 @@ type conn struct {
 
 	// Client side only.
 	portals map[string]*portal
-	qplans  *rewrite.Cache // plans for a connection with another search_path
-	sent    []sentRead     // reads an INSERT may check, see check.go
+	sent    []sentRead // reads an INSERT may check, see check.go
 	nsent   int
 
-	// search_path: statements sent that may change it and are not answered
-	// yet, and whether the server reported a different one.
+	// search_path: how many statements that may change it were sent and are
+	// not followed by a ReadyForQuery yet, and whether the server reported
+	// another one than the Monitor's. PostgreSQL reports a change right
+	// before ReadyForQuery, not when the statement completes.
 	pathPending atomic.Int32
 	pathOther   atomic.Bool
+	pathSeen    atomic.Bool // pathOther was true at some time
 
 	// Server side only.
-	started    bool // the first ReadyForQuery has been seen
+	started    bool  // the first ReadyForQuery has been seen
+	pathDone   int32 // answered statements still counted in pathPending
 	tx         txState
 	sessionIso string // default isolation of new transactions on this connection
 	startIso   string // the same, as the connection started
@@ -133,12 +151,15 @@ func (c *conn) close() {
 
 func (c *conn) serve() {
 	defer c.close()
+	defer c.contain()
 	c.cs = c.client
 	c.cr = newReader(c.client)
+	_ = c.client.SetReadDeadline(time.Now().Add(startupTimeout))
 	pkt, err := c.readStartup()
 	if err != nil {
 		return
 	}
+	_ = c.client.SetReadDeadline(time.Time{})
 	code := binary.BigEndian.Uint32(pkt[4:8])
 	server, err := c.p.dialUpstream()
 	if err != nil {
@@ -177,8 +198,12 @@ func (c *conn) serve() {
 		return
 	}
 
-	done := make(chan error, 1)
-	go func() { done <- c.clientLoop() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c.contain()
+		c.clientDone(c.clientLoop())
+	}()
 	err = c.serverLoop()
 	c.close()
 	<-done
@@ -186,6 +211,36 @@ func (c *conn) serve() {
 		c.p.desyncs.Add(1)
 	}
 }
+
+// clientDone passes the end of the client's side on to PostgreSQL, which
+// then does what it does for a client without a proxy: it answers what was
+// sent before, rolls back an open transaction and ends the session. An app
+// that is killed would otherwise leave its transaction open, with its locks.
+func (c *conn) clientDone(err error) {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		half, ok := c.server.(interface{ CloseWrite() error })
+		if ok && c.sw.Flush() == nil && half.CloseWrite() == nil {
+			return // serverLoop ends when PostgreSQL closes its side
+		}
+	}
+	c.close()
+}
+
+// contain is deferred by both goroutines of a connection. If a bug makes one
+// of them panic, only this connection ends, not every app's.
+func (c *conn) contain() {
+	if r := recover(); r != nil {
+		c.p.log.Error("isowatch proxy: closing a connection after an internal error",
+			"panic", r, "client", c.client.RemoteAddr().String(), "stack", string(debug.Stack()))
+		c.p.desyncs.Add(1)
+		c.close()
+	}
+}
+
+// startupTimeout is how long a client may take to send its startup packet.
+// PostgreSQL gives up after one minute too (authentication_timeout), but it
+// does not know about the client before that packet. A variable for tests.
+var startupTimeout = time.Minute
 
 // readStartup reads the first packet: a StartupMessage or a CancelRequest.
 // An SSLRequest gets "S" and a TLS handshake when ClientTLS is set, else

@@ -291,18 +291,28 @@ func TestConnectionSettings(t *testing.T) {
 	}
 }
 
+// otherSchema creates table tb with (1, 10) and, in a new schema, another
+// table of the same name with other columns and (1, 20). Rewriting a
+// statement for the wrong one makes it fail.
+func (h *harness) otherSchema(tb string) (schema string) {
+	h.t.Helper()
+	schema = tableName("px_schema")
+	h.exec(fmt.Sprintf("INSERT INTO %s VALUES (1, 10)", tb))
+	h.exec(fmt.Sprintf("CREATE SCHEMA %[1]s; CREATE TABLE %[1]s.%[2]s (k int PRIMARY KEY, v int); INSERT INTO %[1]s.%[2]s VALUES (1, 20)", schema, tb))
+	h.t.Cleanup(func() { _, _ = h.direct.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE") })
+	return schema
+}
+
 // TestOtherSearchPath: on a connection with another search_path, a table
 // name without a schema can mean another table. The proxy must not rewrite
-// it (here the other table has no id column, so a rewrite would break the
-// query), and still track names with a schema.
+// it, still track names with a schema, and track the same statement again
+// once the path is back.
 func TestOtherSearchPath(t *testing.T) {
 	tb := tableName("px_path")
-	schema := tableName("px_schema")
 	h := newHarness(t, map[string]string{tb: "id int PRIMARY KEY, v int"})
-	h.exec(fmt.Sprintf("INSERT INTO %s VALUES (1, 10)", tb))
-	h.exec(fmt.Sprintf("CREATE SCHEMA %s; CREATE TABLE %s.%s (k int PRIMARY KEY, v int); INSERT INTO %s.%s VALUES (1, 20)", schema, schema, tb, schema, tb))
-	t.Cleanup(func() { _, _ = h.direct.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE") })
+	schema := h.otherSchema(tb)
 	ctx := context.Background()
+	read := fmt.Sprintf("SELECT v FROM %s WHERE v > 0", tb)
 	for _, mode := range modes {
 		t.Run(mode.String(), func(t *testing.T) {
 			h.reset()
@@ -310,28 +320,103 @@ func TestOtherSearchPath(t *testing.T) {
 			c, _ := pool.Acquire(ctx)
 			defer c.Release()
 			conn := c.Conn()
-			var v int
-			if err := conn.QueryRow(ctx, fmt.Sprintf("SELECT v FROM %s WHERE v > 0", tb)).Scan(&v); err != nil || v != 10 {
-				t.Fatalf("default path: v=%d err=%v", v, err)
-			}
-			if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path = %s, public", schema)); err != nil {
-				t.Fatal(err)
-			}
-			if err := conn.QueryRow(ctx, fmt.Sprintf("SELECT v FROM %s WHERE v > 0", tb)).Scan(&v); err != nil || v != 20 {
-				t.Fatalf("other path, no schema: v=%d err=%v", v, err)
-			}
-			if err := conn.QueryRow(ctx, fmt.Sprintf("SELECT v FROM public.%s WHERE id = 1", tb)).Scan(&v); err != nil || v != 10 {
-				t.Fatalf("other path, with schema: v=%d err=%v", v, err)
-			}
-			if _, err := conn.Exec(ctx, "RESET search_path"); err != nil {
-				t.Fatal(err)
-			}
-			if err := conn.QueryRow(ctx, fmt.Sprintf("SELECT v FROM %s WHERE v > 5", tb)).Scan(&v); err != nil || v != 10 {
-				t.Fatalf("after RESET: v=%d err=%v", v, err)
+			for range 2 { // the second time every statement is prepared already
+				var v int
+				if err := conn.QueryRow(ctx, read).Scan(&v); err != nil || v != 10 {
+					t.Fatalf("default path: v=%d err=%v", v, err)
+				}
+				if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path = %s, public", schema)); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.QueryRow(ctx, read).Scan(&v); err != nil || v != 20 {
+					t.Fatalf("other path, no schema: v=%d err=%v", v, err)
+				}
+				if err := conn.QueryRow(ctx, fmt.Sprintf("SELECT v FROM public.%s WHERE id = 1", tb)).Scan(&v); err != nil || v != 10 {
+					t.Fatalf("other path, with schema: v=%d err=%v", v, err)
+				}
+				// The default path in other words.
+				if _, err := conn.Exec(ctx, "SET search_path = public"); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.QueryRow(ctx, read).Scan(&v); err != nil || v != 10 {
+					t.Fatalf("public only: v=%d err=%v", v, err)
+				}
+				if _, err := conn.Exec(ctx, "RESET search_path"); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.QueryRow(ctx, read).Scan(&v); err != nil || v != 10 {
+					t.Fatalf("after RESET: v=%d err=%v", v, err)
+				}
 			}
 			txns, _ := h.reported()
-			if len(txns) != 3 {
-				t.Fatalf("want 3 reads reported (before, with schema, after RESET), got %d", len(txns))
+			if len(txns) != 8 {
+				t.Fatalf("want 4 reads reported each time (before, with schema, public only, after RESET), got %d", len(txns))
+			}
+		})
+	}
+}
+
+// TestSearchPathPerTransaction: an app with a schema for each tenant sets
+// search_path in every transaction, on connections it shares with
+// statements on the default path. In a batch, the statement that sets it
+// and the ones that depend on it arrive together, before PostgreSQL can
+// report the change.
+func TestSearchPathPerTransaction(t *testing.T) {
+	tb := tableName("px_tenant")
+	h := newHarness(t, map[string]string{tb: "id int PRIMARY KEY, v int"})
+	schema := h.otherSchema(tb)
+	ctx := context.Background()
+	read := fmt.Sprintf("SELECT v FROM %s WHERE v > $1", tb)
+	sets := []string{
+		fmt.Sprintf("SET LOCAL search_path = %s, public", schema),
+		fmt.Sprintf("SELECT set_config('search_path', '%s, public', true)", schema),
+		fmt.Sprintf("DO $$ BEGIN PERFORM set_config('search_path', '%s, public', true); END $$", schema),
+	}
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			h.reset()
+			pool := h.pool(mode)
+			tenant, _ := pool.Acquire(ctx)
+			defer tenant.Release()
+			other, _ := pool.Acquire(ctx)
+			defer other.Release()
+			var v int
+			for range 2 {
+				for _, set := range sets {
+					if err := pgx.BeginFunc(ctx, tenant, func(tx pgx.Tx) error {
+						if _, err := tx.Exec(ctx, set); err != nil {
+							return err
+						}
+						return tx.QueryRow(ctx, read, 0).Scan(&v)
+					}); err != nil || v != 20 {
+						t.Fatalf("%s: v=%d err=%v", set, v, err)
+					}
+					for _, c := range []*pgxpool.Conn{tenant, other} {
+						if err := c.QueryRow(ctx, read, 0).Scan(&v); err != nil || v != 10 {
+							t.Fatalf("on the default path, after %s: v=%d err=%v", set, v, err)
+						}
+					}
+					b := &pgx.Batch{}
+					b.Queue(set)
+					b.Queue(read, 0)
+					br := tenant.SendBatch(ctx, b)
+					_, err := br.Exec()
+					if err == nil {
+						err = br.QueryRow().Scan(&v)
+					}
+					if cerr := br.Close(); err != nil || cerr != nil || v != 20 {
+						t.Fatalf("in a batch, %s: v=%d err=%v, %v", set, v, err, cerr)
+					}
+				}
+			}
+			txns, _ := h.reported()
+			if len(txns) != 12 {
+				t.Fatalf("%d transactions reported, want the 12 reads on the default path", len(txns))
+			}
+			for _, x := range txns {
+				if len(x.Reads) != 1 {
+					t.Fatalf("one read each: %+v", x)
+				}
 			}
 		})
 	}
