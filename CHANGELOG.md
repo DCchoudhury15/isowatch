@@ -13,6 +13,12 @@ collector image are released together with the same version. See
 
 ## [Unreleased]
 
+### Added
+
+- A [documentation site](https://dcchoudhury15.github.io/isowatch/), built from
+  `docs/`: a quickstart, how each kind of race works with diagrams, recipes for
+  common situations, and a reference for every option, flag and metric.
+
 ## [0.1.0] - 2026-12-22
 
 The first release.

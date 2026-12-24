@@ -2,6 +2,8 @@
 
 **IsoWatch tells you when concurrent requests silently corrupt your data in PostgreSQL, and exactly which requests did it.**
 
+**[Documentation](https://dcchoudhury15.github.io/isowatch/)** · [Quickstart](https://dcchoudhury15.github.io/isowatch/quickstart/) · [Recipes](https://dcchoudhury15.github.io/isowatch/recipes/) · [Website](https://isowatch.vercel.app)
+
 ## The problem in one example
 
 Two people deposit money into the same account at the same moment:
@@ -56,7 +58,7 @@ If request B read version 100 but replaced version 150, B overwrote a write it n
 
 The extra columns are hidden. Your code gets exactly the rows and columns it asked for.
 
-Read more: [How it works](docs/how-it-works.md)
+Read more: [How it works](https://dcchoudhury15.github.io/isowatch/how-it-works/)
 
 ## See it in 2 minutes (Docker only)
 
@@ -119,7 +121,7 @@ The database lost 183 deposits, and IsoWatch counted exactly 183. The fixed code
 go get github.com/DCchoudhury15/isowatch/capture@latest
 ```
 
-You need PostgreSQL 18+, pgx v5 or `database/sql` (GORM, sqlx, lib/pq), and cgo with a C compiler (IsoWatch parses SQL with the real PostgreSQL parser). See [Installing](docs/install.md).
+You need PostgreSQL 18+, pgx v5 or `database/sql` (GORM, sqlx, lib/pq), and cgo with a C compiler (IsoWatch parses SQL with the real PostgreSQL parser). See [Installing](https://dcchoudhury15.github.io/isowatch/install/).
 
 ```go
 import "github.com/DCchoudhury15/isowatch/capture"
@@ -167,7 +169,7 @@ db := sql.OpenDB(mon.WrapConnector(stdlib.GetConnector(*cfg))) // or pq.NewConne
 gdb, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{})
 ```
 
-Statements outside a transaction are tracked too, so this read-then-write race is found when you check by request (`checker.ByTrace` or `group_by: trace`). `capture.Config{WatchAll: true}` watches every table with a primary key, and `mon.CoverageReport()` shows which of your statements IsoWatch could not check. See [Adding IsoWatch to an existing app](docs/adopting.md).
+Statements outside a transaction are tracked too, so this read-then-write race is found when you check by request (`checker.ByTrace` or `group_by: trace`). `capture.Config{WatchAll: true}` watches every table with a primary key, and `mon.CoverageReport()` shows which of your statements IsoWatch could not check. See [Adding IsoWatch to an existing app](https://dcchoudhury15.github.io/isowatch/adopting/).
 
 **Two ways to check:**
 
@@ -176,7 +178,7 @@ Statements outside a transaction are tracked too, so this read-then-write race i
 | In your app | `capture.NewCheckerSink(...)` | Tests, staging, small services |
 | In the collector | `capture.NewOTelSink(nil)` + the IsoWatch collector | Production, many services, alerts in your tracing tool |
 
-If your app samples traces, use `capture.NewOTLPSink(...)` instead of `NewOTelSink`. It sends every transaction to the collector, whatever your sampler decides, so anomalies are not missed. See [Running in production](docs/production.md).
+If your app samples traces, use `capture.NewOTLPSink(...)` instead of `NewOTelSink`. It sends every transaction to the collector, whatever your sampler decides, so anomalies are not missed. See [Running in production](https://dcchoudhury15.github.io/isowatch/production/).
 
 ## Catch races in `go test`
 
@@ -190,7 +192,7 @@ isowatchtest.Concurrently(t, 20, func(i int) error {
 // the test fails at the end if any deposit was lost
 ```
 
-Only the test database needs PostgreSQL 18. Read more: [Testing with IsoWatch](docs/testing.md)
+Only the test database needs PostgreSQL 18. Read more: [Testing with IsoWatch](https://dcchoudhury15.github.io/isowatch/testing/)
 
 ## Any language: the proxy
 
@@ -202,7 +204,7 @@ make proxy
 # then connect your app to proxy-host:6432 instead of db:5432
 ```
 
-It rewrites statements on watched tables like the library does, removes the extra columns before your app sees the results, and logs each anomaly (or sends the transactions to the collector). sqlcommenter comments in your SQL (`traceparent`, `route`, `controller`, `action`) link the anomalies to your traces and name the transactions. Read more: [The IsoWatch proxy](docs/proxy.md)
+It rewrites statements on watched tables like the library does, removes the extra columns before your app sees the results, and logs each anomaly (or sends the transactions to the collector). sqlcommenter comments in your SQL (`traceparent`, `route`, `controller`, `action`) link the anomalies to your traces and name the transactions. Read more: [The IsoWatch proxy](https://dcchoudhury15.github.io/isowatch/proxy/)
 
 ## From finding to fixing: protection
 
@@ -220,7 +222,7 @@ After that, `Do` runs those named transactions at SERIALIZABLE and retries them 
 
 In the tests, the same buggy counter lost 16 increments before IsoWatch protected it, then **0 out of the next 640**. Be aware: the first anomaly still happens (IsoWatch has to see it), retries cost time on very hot rows, and `fn` may run more than once, so it must not send emails or call other services before it commits.
 
-With many replicas, give the Monitor a shared store: make one with `protection.NewPostgres` and set it as `Config.ProtectionStore`. Then a name protected on one replica reaches every replica within seconds and survives restarts. See [Running in production](docs/production.md#2-share-protection-across-replicas).
+With many replicas, give the Monitor a shared store: make one with `protection.NewPostgres` and set it as `Config.ProtectionStore`. Then a name protected on one replica reaches every replica within seconds and survives restarts. See [Running in production](https://dcchoudhury15.github.io/isowatch/production/#2-share-protection-across-replicas).
 
 ## Ignoring what you accept
 
@@ -242,13 +244,13 @@ make collector                                   # builds collector/build/isowat
 cd examples/bank && go run . serve -mode otlp    # the demo, sending spans to it
 ```
 
-Each release also has a ready image, `ghcr.io/dcchoudhury15/isowatch-collector`, and binaries for Linux and macOS. See [Installing](docs/install.md).
+Each release also has a ready image, `ghcr.io/dcchoudhury15/isowatch-collector`, and binaries for Linux and macOS. See [Installing](https://dcchoudhury15.github.io/isowatch/install/).
 
-One bug that happens a thousand times is one **issue**: one anomaly span, then a running count. The processor can also post new issues to Slack (or any webhook), protect the transactions involved for every replica, and export `isowatch_*` metrics with ready-made alert rules. See [Running the collector](docs/collector.md) and [Metrics and alerts](docs/alerts.md).
+One bug that happens a thousand times is one **issue**: one anomaly span, then a running count. The processor can also post new issues to Slack (or any webhook), protect the transactions involved for every replica, and export `isowatch_*` metrics with ready-made alert rules. See [Running the collector](https://dcchoudhury15.github.io/isowatch/collector/) and [Metrics and alerts](https://dcchoudhury15.github.io/isowatch/alerts/).
 
 ## Results
 
-All of these were measured against a real PostgreSQL 18. See [Results](docs/results.md) for details and how to repeat them.
+All of these were measured against a real PostgreSQL 18. See [Results](https://dcchoudhury15.github.io/isowatch/results/) for details and how to repeat them.
 
 | Check | Result |
 |---|---|
@@ -269,15 +271,15 @@ All of these were measured against a real PostgreSQL 18. See [Results](docs/resu
 
 IsoWatch is careful: when it is not sure it can rewrite a query safely, it runs the query unchanged and simply does not track it. That can cause a missed anomaly, but never a false alarm and never a broken query.
 
-Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](docs/results.md#8-real-apps-unchanged-through-the-proxy)). Counts over a join of two tables are followed too, and so are `GROUP BY` queries, writes inside `WITH` queries, `MERGE`, and two transactions that both insert because neither could see the other's row (a double booking), whether the check is an `INSERT ... WHERE NOT EXISTS`, or a `SELECT`, `count(*)` or `SELECT EXISTS` that finds nothing followed by an `INSERT`. It does not yet follow reads inside `WITH` queries, `GROUP BY` with `LIMIT`, `DISTINCT`, `UNION`, subqueries, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](docs/limitations.md)
+Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](https://dcchoudhury15.github.io/isowatch/results/#8-real-apps-unchanged-through-the-proxy)). Counts over a join of two tables are followed too, and so are `GROUP BY` queries, writes inside `WITH` queries, `MERGE`, and two transactions that both insert because neither could see the other's row (a double booking), whether the check is an `INSERT ... WHERE NOT EXISTS`, or a `SELECT`, `count(*)` or `SELECT EXISTS` that finds nothing followed by an `INSERT`. It does not yet follow reads inside `WITH` queries, `GROUP BY` with `LIMIT`, `DISTINCT`, `UNION`, subqueries, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](https://dcchoudhury15.github.io/isowatch/limitations/)
 
 ## Is this new?
 
 Checking for isolation anomalies is a well studied research area. IsoWatch does not invent a new checking algorithm. What it adds, as far as our research found, is doing it **continuously, on real production traffic, for normal applications, using exact row versions, with every alert linked to request traces**. Existing tools work offline on captured logs, predict anomalies that might happen, or test database engines rather than applications.
 
-* [Who has built what](docs/prior-art.md)
-* [Is this a real problem?](docs/market-validation.md)
-* [How people fix it today, and where IsoWatch fits](docs/solutions-landscape.md)
+* [Who has built what](https://dcchoudhury15.github.io/isowatch/prior-art/)
+* [Is this a real problem?](https://dcchoudhury15.github.io/isowatch/market-validation/)
+* [How people fix it today, and where IsoWatch fits](https://dcchoudhury15.github.io/isowatch/solutions-landscape/)
 
 ## Project layout
 
@@ -296,7 +298,7 @@ Checking for isolation anomalies is a well studied research area. IsoWatch does 
 | `docker/`, `docker-compose.yml` | Run everything in Docker |
 | `.github/workflows/` | Tests on every push, with a real PostgreSQL 18, and the release on version tags |
 | `scripts/` | The check run before a release (see [RELEASING.md](RELEASING.md)) |
-| `docs/` | How it works, limitations, results, research |
+| `docs/`, `mkdocs.yml` | The [documentation site](https://dcchoudhury15.github.io/isowatch/) |
 | `site/` | The project web page |
 
 ## Running the tests
