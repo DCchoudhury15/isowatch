@@ -112,14 +112,16 @@ The collector shows them at `http://localhost:8888/metrics`. The proxy and the l
 | Metric | Labels | Meaning |
 |---|---|---|
 | `isowatch_anomalies` | `kind`, `table`, `txn_name` | how many problems were found |
+| `isowatch_last_anomaly_timestamp_seconds` | `kind`, `table`, `txn_name` | when the last one of this kind was found, as a Unix time |
 | `isowatch_lost_writes` | `table` | how many writes were lost |
+| `isowatch_last_lost_write_timestamp_seconds` | `table` | when the last lost write was found, as a Unix time |
 | `isowatch_transactions` | | how many transactions were checked |
 | `isowatch_decode_errors` | | how many records could not be read |
 | `isowatch_notifications_dropped` | `target` | how many messages were lost. `target` is `webhook` or `protection` |
 | `isowatch_issues` | | how many issues are remembered now |
 | `isowatch_window_transactions` | | how many transactions are remembered now |
 
-The last two can go down. All others only go up.
+`isowatch_issues` and `isowatch_window_transactions` can go down. All others only go up. They start again when the collector restarts.
 
 - If several tables or names are in one problem, they are joined with a comma.
 - `txn_name` is `unnamed` if there is no name.

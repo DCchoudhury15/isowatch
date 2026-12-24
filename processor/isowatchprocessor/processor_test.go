@@ -120,6 +120,9 @@ func TestLostUpdateBecomesAnomalySpan(t *testing.T) {
 	if a.Status().Code() != ptrace.StatusCodeError || !strings.Contains(a.Status().Message(), "Lost update") {
 		t.Fatalf("status = %v %q", a.Status().Code(), a.Status().Message())
 	}
+	if a.EndTimestamp() <= a.StartTimestamp() {
+		t.Fatalf("the anomaly span takes no time: %v to %v", a.StartTimestamp(), a.EndTimestamp())
+	}
 	if fix, _ := a.Attributes().Get("isowatch.anomaly.fix"); !strings.Contains(fix.Str(), "FOR UPDATE") {
 		t.Fatalf("fix = %q", fix.Str())
 	}

@@ -117,6 +117,101 @@ func TestMetricsCountEveryOccurrence(t *testing.T) {
 	}
 }
 
+// timeOf returns the value of a "last ..." metric for one set of labels.
+func timeOf(t *testing.T, tel *componenttest.Telemetry, name string, labels ...attribute.KeyValue) int64 {
+	t.Helper()
+	m, err := tel.GetMetric(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, ok := m.Data.(metricdata.Gauge[int64])
+	if !ok {
+		t.Fatalf("%s is %T, want an int64 gauge", name, m.Data)
+	}
+	want := attribute.NewSet(labels...)
+	for _, dp := range g.DataPoints {
+		if dp.Attributes.Equals(&want) {
+			return dp.Value
+		}
+	}
+	t.Fatalf("%s has no value for %v", name, labels)
+	return 0
+}
+
+// The alerts ask when the last problem of a kind happened. Each set of
+// labels has its own time, and it moves with every anomaly, also those that
+// add no span.
+func TestLastProblemTimes(t *testing.T) {
+	tel, set := telemetrySettings(t)
+	p, _, _ := startProcessor(t, set, createDefaultConfig())
+	at := time.Unix(1_800_000_000, 0)
+	p.now = func() time.Time { return at }
+	withdraw := depositRace
+	withdraw.nameA, withdraw.nameB = "withdraw", "withdraw"
+	labels := func(name string) []attribute.KeyValue {
+		return []attribute.KeyValue{attribute.String("kind", "lost-update"), attribute.String("table", "public.acct"), attribute.String("txn_name", name)}
+	}
+
+	sendRace(t, p, 0, depositRace)
+	if got := timeOf(t, tel, metricLastAnomaly, labels("deposit")...); got != 1_800_000_000 {
+		t.Fatalf("time of the first anomaly = %d", got)
+	}
+	at = at.Add(5 * time.Minute)
+	sendRace(t, p, 1, withdraw)
+	at = at.Add(5 * time.Minute)
+	sendRace(t, p, 2, withdraw)
+	if got := timeOf(t, tel, metricLastAnomaly, labels("deposit")...); got != 1_800_000_000 {
+		t.Fatalf("time for deposit = %d, want it unchanged", got)
+	}
+	if got := timeOf(t, tel, metricLastAnomaly, labels("withdraw")...); got != 1_800_000_600 {
+		t.Fatalf("time for withdraw = %d, want the second one", got)
+	}
+
+	// Lost writes are measured on the timer, so they have its time.
+	p.tick(time.Unix(1_800_000_630, 0))
+	table := attribute.String("table", "public.acct")
+	if got := timeOf(t, tel, metricLastLost, table); got != 1_800_000_630 {
+		t.Fatalf("time of the lost writes = %d", got)
+	}
+	p.tick(time.Unix(1_800_000_660, 0)) // nothing new
+	if got := timeOf(t, tel, metricLastLost, table); got != 1_800_000_630 {
+		t.Fatalf("time of the lost writes after a quiet tick = %d", got)
+	}
+}
+
+// Counters whose labels are known are there from the start, at 0, so that
+// Prometheus sees the first increase.
+func TestCountersStartAtZero(t *testing.T) {
+	tel, set := telemetrySettings(t)
+	cfg := createDefaultConfig()
+	cfg.Webhook.URL = "http://localhost:1/hook"
+	cfg.Protection.DSN = "postgres://nobody@localhost:1/none"
+	startProcessor(t, set, cfg)
+	points := func(name string) []metricdata.DataPoint[int64] {
+		m, err := tel.GetMetric(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Data.(metricdata.Sum[int64]).DataPoints
+	}
+	for name, want := range map[string]int{metricTransactions: 1, metricDecodeErrors: 1, metricDropped: 2} {
+		got := points(name)
+		if len(got) != want {
+			t.Fatalf("%s has %d values at the start, want %d", name, len(got), want)
+		}
+		for _, dp := range got {
+			if dp.Value != 0 {
+				t.Fatalf("%s starts at %d", name, dp.Value)
+			}
+		}
+	}
+	for _, target := range []string{"webhook", "protection"} {
+		if got := sumOf(t, tel, metricDropped, attribute.String("target", target)); got != 0 {
+			t.Fatalf("%s{%s} = %d", metricDropped, target, got)
+		}
+	}
+}
+
 func TestLostWritesAreCountedOnce(t *testing.T) {
 	tel, set := telemetrySettings(t)
 	cfg := createDefaultConfig()

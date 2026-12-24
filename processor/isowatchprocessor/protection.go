@@ -61,6 +61,7 @@ func newProtector(cfg ProtectionConfig, logger *zap.Logger, tel *telemetry) (*pr
 		dur:    cfg.Duration,
 	}
 	p.w = newWorker(protectionQueue, p.write)
+	tel.droppedNotifications(context.Background(), "protection", 0)
 	return p, nil
 }
 
@@ -135,7 +136,7 @@ func (p *protector) protect(ctx context.Context, a checker.Anomaly, issueID stri
 		p.mu.Unlock()
 		if !p.w.offer(protectItem{name: n, reason: reason, until: until}) {
 			p.forget(n)
-			p.tel.droppedNotification(ctx, "protection")
+			p.tel.droppedNotifications(ctx, "protection", 1)
 			p.logger.Warn("isowatch protection queue is full, name not written yet", zap.String("name", n))
 		}
 	}

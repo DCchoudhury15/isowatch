@@ -51,7 +51,11 @@ A real example from the [demo](quickstart.md), after 200 deposits. The bank lost
 ```text
 isowatch_anomalies{kind="lost-update",table="public.accounts",txn_name="deposit"} 199
 isowatch_anomalies{kind="write-skew",table="public.doctors",txn_name="leave"} 1
+isowatch_decode_errors 0
 isowatch_issues 2
+isowatch_last_anomaly_timestamp_seconds{kind="lost-update",table="public.accounts",txn_name="deposit"} 1.79809712e+09
+isowatch_last_anomaly_timestamp_seconds{kind="write-skew",table="public.doctors",txn_name="leave"} 1.79809712e+09
+isowatch_last_lost_write_timestamp_seconds{table="public.accounts"} 1.798097125e+09
 isowatch_lost_writes{table="public.accounts"} 183
 isowatch_transactions 202
 isowatch_window_transactions 202
@@ -63,7 +67,7 @@ isowatch_window_transactions 202
 
 | Alert | What it means | What to do |
 |---|---|---|
-| `IsoWatchLostWrites` | your app lost data in the last 15 minutes | [fix the bug](recipes/fix-a-race.md), or [protect the code](concepts/protection.md) until you do |
+| `IsoWatchLostWrites` | your app lost data in the last 15 minutes. It names the table | [fix the bug](recipes/fix-a-race.md), or [protect the code](concepts/protection.md) until you do |
 | `IsoWatchAnomaly` | two requests clashed in the last 10 minutes | search your tracing tool for `isowatch.anomaly`. It holds the SQL and the fix |
 | `IsoWatchSeesNoTransactions` | no records arrive any more | check that your apps still send to this collector |
 | `IsoWatchDecodeErrors` | records arrive, but cannot be read | the apps may use a newer IsoWatch than the collector. Upgrade the collector |
@@ -71,23 +75,15 @@ isowatch_window_transactions 202
 
 Always keep `IsoWatchSeesNoTransactions` on. Without it, a broken setup looks like good news.
 
-!!! warning "The first time can be missed"
+The first two alerts also work the first time a bug happens. For this, they need collector 0.1.1 or newer.
 
-    Prometheus alerts when a number grows. When a new bug happens for the first time, its number appears, but there is no older number to
-    compare it with. So the first two alerts can stay quiet until the bug happens again.
+!!! note "If you write your own rules"
 
-    To hear about the first time, turn on [Slack messages](collector.md#webhook), or add this rule:
+    A rule like `increase(isowatch_anomalies[10m]) > 0` misses the first time. A counter appears together with the first problem, so
+    Prometheus has no older number to compare it with. Ask when the last problem happened instead:
 
-    ```yaml
-    - alert: IsoWatchNewAnomaly
-      expr: |
-        sum by (kind, table, txn_name) (
-          isowatch_anomalies unless isowatch_anomalies offset 10m
-        ) > 0
-      labels:
-        severity: warning
-      annotations:
-        summary: "New {{ $labels.kind }} on {{ $labels.table }} ({{ $labels.txn_name }})"
+    ```promql
+    time() - isowatch_last_anomaly_timestamp_seconds < 600
     ```
 
 If an alert is not a problem for you, [ignore](concepts/anomalies.md#ignore-what-you-accept) the table or the name.

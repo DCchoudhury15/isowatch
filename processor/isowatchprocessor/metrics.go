@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -12,10 +13,17 @@ import (
 
 // Metric names. The collector's own Prometheus endpoint (port 8888) serves
 // them exactly like this, without a "_total" suffix (checked with collector
-// v0.162). Other exporters may add one.
+// v0.167). Other exporters may add one.
+//
+// The two "last" metrics hold a Unix time, for alerts. A counter with labels
+// appears with its first anomaly, already at 1 or more, so an alert that
+// waits for a counter to grow stays quiet the first time a bug happens. The
+// time of the last one has no such gap.
 const (
 	metricAnomalies    = "isowatch_anomalies"
+	metricLastAnomaly  = "isowatch_last_anomaly_timestamp_seconds"
 	metricLostWrites   = "isowatch_lost_writes"
+	metricLastLost     = "isowatch_last_lost_write_timestamp_seconds"
 	metricTransactions = "isowatch_transactions"
 	metricDecodeErrors = "isowatch_decode_errors"
 	metricWindow       = "isowatch_window_transactions"
@@ -34,7 +42,9 @@ const otherLabel = "other"
 
 type telemetry struct {
 	anomalies    metric.Int64Counter
+	lastAnomaly  metric.Int64Gauge
 	lostWrites   metric.Int64Counter
+	lastLost     metric.Int64Gauge
 	transactions metric.Int64Counter
 	decodeErrors metric.Int64Counter
 	dropped      metric.Int64Counter
@@ -52,9 +62,17 @@ func newTelemetry(mp metric.MeterProvider, p *isowatch) (*telemetry, error) {
 		metric.WithDescription("Isolation anomalies found, by kind, tables and transaction names."),
 		metric.WithUnit("{anomaly}"))
 	errs = errors.Join(errs, err)
+	t.lastAnomaly, err = m.Int64Gauge(metricLastAnomaly,
+		metric.WithDescription("When the last isolation anomaly was found, as a Unix time, by kind, tables and transaction names."),
+		metric.WithUnit("s"))
+	errs = errors.Join(errs, err)
 	t.lostWrites, err = m.Int64Counter(metricLostWrites,
 		metric.WithDescription("Writes whose effect was overwritten by a transaction that never saw them."),
 		metric.WithUnit("{write}"))
+	errs = errors.Join(errs, err)
+	t.lastLost, err = m.Int64Gauge(metricLastLost,
+		metric.WithDescription("When the last lost write was found, as a Unix time, by table."),
+		metric.WithUnit("s"))
 	errs = errors.Join(errs, err)
 	t.transactions, err = m.Int64Counter(metricTransactions,
 		metric.WithDescription("Transactions read from isowatch.txn spans and checked."),
@@ -87,13 +105,19 @@ func newTelemetry(mp metric.MeterProvider, p *isowatch) (*telemetry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Show these from the start, at 0. Then Prometheus sees them grow the
+	// first time something happens, and nobody has to guess whether a
+	// metric that is not there means 0.
+	t.transactions.Add(context.Background(), 0)
+	t.decodeErrors.Add(context.Background(), 0)
 	return t, nil
 }
 
-// anomaly counts one anomaly. The table label lists the tables in the
-// cycle and txn_name the transaction names, each sorted and joined with
-// ",", so one anomaly adds exactly 1 and sum() is the number of anomalies.
-func (t *telemetry) anomaly(ctx context.Context, g sig) {
+// anomaly counts one anomaly found at the given time. The table label lists
+// the tables in the cycle and txn_name the transaction names, each sorted and
+// joined with ",", so one anomaly adds exactly 1 and sum() is the number of
+// anomalies.
+func (t *telemetry) anomaly(ctx context.Context, g sig, now time.Time) {
 	table, names := labelsFor(g)
 	key := string(g.kind) + "\x00" + table + "\x00" + names
 	t.mu.Lock()
@@ -105,10 +129,12 @@ func (t *telemetry) anomaly(ctx context.Context, g sig) {
 		}
 	}
 	t.mu.Unlock()
-	t.anomalies.Add(ctx, 1, metric.WithAttributes(
+	labels := metric.WithAttributes(
 		attribute.String("kind", string(g.kind)),
 		attribute.String("table", table),
-		attribute.String("txn_name", names)))
+		attribute.String("txn_name", names))
+	t.anomalies.Add(ctx, 1, labels)
+	t.lastAnomaly.Record(ctx, now.Unix(), labels)
 }
 
 func labelsFor(g sig) (table, names string) {
@@ -120,7 +146,8 @@ func labelsFor(g sig) (table, names string) {
 	return table, names
 }
 
-func (t *telemetry) lost(ctx context.Context, table string, n int64) {
+// lost counts n lost writes on a table, found at the given time.
+func (t *telemetry) lost(ctx context.Context, table string, n int64, now time.Time) {
 	key := "lost\x00" + table
 	t.mu.Lock()
 	if !t.series[key] {
@@ -131,11 +158,15 @@ func (t *telemetry) lost(ctx context.Context, table string, n int64) {
 		}
 	}
 	t.mu.Unlock()
-	t.lostWrites.Add(ctx, n, metric.WithAttributes(attribute.String("table", table)))
+	labels := metric.WithAttributes(attribute.String("table", table))
+	t.lostWrites.Add(ctx, n, labels)
+	t.lastLost.Record(ctx, now.Unix(), labels)
 }
 
-func (t *telemetry) droppedNotification(ctx context.Context, target string) {
-	t.dropped.Add(ctx, 1, metric.WithAttributes(attribute.String("target", target)))
+// droppedNotifications counts n messages that were dropped. The two targets
+// call it with 0 when they start (see newTelemetry).
+func (t *telemetry) droppedNotifications(ctx context.Context, target string, n int64) {
+	t.dropped.Add(ctx, n, metric.WithAttributes(attribute.String("target", target)))
 }
 
 func (t *telemetry) shutdown() {

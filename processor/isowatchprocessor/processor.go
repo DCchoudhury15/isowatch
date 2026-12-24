@@ -109,7 +109,7 @@ func (p *isowatch) Start(context.Context, component.Host) error {
 // tick runs on the evict timer: it measures lost writes, then forgets old
 // transactions.
 func (p *isowatch) tick(now time.Time) {
-	p.measureLostWrites(context.Background())
+	p.measureLostWrites(context.Background(), now)
 	if p.checker.Evict(now) > 0 && len(p.lostBase) > 0 {
 		// Some lost writes may have left the window with the transactions
 		// that were just forgotten. Start counting from what is left.
@@ -128,7 +128,7 @@ func (p *isowatch) tick(now time.Time) {
 // since the last measurement. If an ignored anomaly happened in the same
 // interval, the increase may belong to it, so it is not counted. This can
 // make the number a little low, never high.
-func (p *isowatch) measureLostWrites(ctx context.Context) {
+func (p *isowatch) measureLostWrites(ctx context.Context, now time.Time) {
 	sup := p.checker.Stats().Suppressed
 	dirty := p.lostDirty.Swap(false)
 	if !dirty && sup == p.lastSup {
@@ -142,7 +142,7 @@ func (p *isowatch) measureLostWrites(ctx context.Context) {
 			if inc <= 0 {
 				continue
 			}
-			p.tel.lost(ctx, table, inc)
+			p.tel.lost(ctx, table, inc, now)
 			owner, on := "", 0
 			for _, is := range active {
 				if slices.Contains(is.Tables, table) {
@@ -335,8 +335,9 @@ func decodeInOrder(items []txnSpan, add func(*txnSpan)) {
 // gets a span.
 func (p *isowatch) observe(ctx context.Context, a checker.Anomaly) seen {
 	g := signature(a)
-	s := p.issues.observe(g, p.now())
-	p.tel.anomaly(ctx, g)
+	now := p.now()
+	s := p.issues.observe(g, now)
+	p.tel.anomaly(ctx, g, now)
 	p.lostDirty.Store(true)
 	if p.prot != nil {
 		p.prot.protect(ctx, a, g.id)
@@ -445,7 +446,7 @@ func (p *isowatch) appendAnomalies(td ptrace.Traces, all []found) {
 		}
 		span.SetSpanID(newSpanID())
 		span.SetStartTimestamp(now)
-		span.SetEndTimestamp(now)
+		span.SetEndTimestamp(now + 1000) // 1 microsecond: Jaeger puts a warning on a span that took no time
 		span.SetKind(ptrace.SpanKindInternal)
 		span.Status().SetCode(ptrace.StatusCodeError)
 		span.Status().SetMessage(a.Summary)

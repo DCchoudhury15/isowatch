@@ -2,37 +2,92 @@
 rule_files: [alerts.yaml]
 evaluation_interval: 1m
 tests:
-  # A burst of lost updates fires IsoWatchAnomaly and IsoWatchLostWrites.
+  # The first anomaly ever fires both alerts at once, although no counter
+  # grows after it appeared. In these tests, time starts at 0, so a last_
+  # metric of 120 means: 2 minutes after the start.
   - interval: 1m
     input_series:
       - series: 'isowatch_anomalies{kind="lost-update",table="public.accounts",txn_name="deposit",otel_scope_name="x"}'
-        values: '0 0 50 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199 199'
+        values: '_ _ 1x28'
+      - series: 'isowatch_last_anomaly_timestamp_seconds{kind="lost-update",table="public.accounts",txn_name="deposit",otel_scope_name="x"}'
+        values: '_ _ 120x28'
       - series: 'isowatch_lost_writes{table="public.accounts"}'
-        values: '0 0 40 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183 183'
+        values: '_ _ 1x28'
+      - series: 'isowatch_last_lost_write_timestamp_seconds{table="public.accounts"}'
+        values: '_ _ 120x28'
       - series: 'isowatch_transactions'
-        values: '0+10x24'
+        values: '0+10x30'
     alert_rule_test:
-      - eval_time: 5m
+      - eval_time: 1m
+        alertname: IsoWatchAnomaly
+        exp_alerts: []
+      - eval_time: 2m
         alertname: IsoWatchAnomaly
         exp_alerts:
           - exp_labels: {severity: warning, kind: lost-update, table: public.accounts, txn_name: deposit}
             exp_annotations:
               summary: "lost-update on public.accounts (deposit)"
-              description: "IsoWatch saw this anomaly about 199 times in 10 minutes. Search your tracing backend for isowatch.anomaly spans: they show the SQL, the requests involved and how to fix it."
-      - eval_time: 5m
+              description: "IsoWatch saw this less than 10 minutes ago. Count since the collector started: 1. Search your tracing backend for isowatch.anomaly spans: they show the SQL, the requests involved and how to fix it."
+      - eval_time: 2m
         alertname: IsoWatchLostWrites
         exp_alerts:
-          - exp_labels: {severity: critical}
+          - exp_labels: {severity: critical, table: public.accounts}
             exp_annotations:
-              summary: "IsoWatch counted lost writes"
-              description: "About 183 writes were overwritten in 15 minutes by transactions that never saw them. See the IsoWatchAnomaly alerts for where."
-      # Quiet again once the counter stops growing for longer than the window.
-      - eval_time: 20m
+              summary: "Lost writes on public.accounts"
+              description: "Less than 15 minutes ago, a write was overwritten by a transaction that never saw it. Count since the collector started: 1. See the IsoWatchAnomaly alerts for where."
+      # Quiet again 10 and 15 minutes later.
+      - eval_time: 12m
         alertname: IsoWatchAnomaly
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: IsoWatchLostWrites
+        exp_alerts:
+          - exp_labels: {severity: critical, table: public.accounts}
+            exp_annotations:
+              summary: "Lost writes on public.accounts"
+              description: "Less than 15 minutes ago, a write was overwritten by a transaction that never saw it. Count since the collector started: 1. See the IsoWatchAnomaly alerts for where."
+      - eval_time: 17m
+        alertname: IsoWatchLostWrites
         exp_alerts: []
       - eval_time: 20m
         alertname: IsoWatchSeesNoTransactions
         exp_alerts: []
+
+  # A burst, then quiet, then one more. A scrape that failed, and a collector
+  # that restarted (its metrics are gone until the next anomaly), raise
+  # nothing by themselves.
+  - interval: 1m
+    input_series:
+      - series: 'isowatch_anomalies{kind="lost-update",table="public.accounts",txn_name="deposit"}'
+        values: '50 199 199x20 stale 199x20 stale _x10 1x20'
+      - series: 'isowatch_last_anomaly_timestamp_seconds{kind="lost-update",table="public.accounts",txn_name="deposit"}'
+        values: '0 60 60x20 stale 60x20 stale _x10 3300x20'
+      - series: 'isowatch_transactions'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IsoWatchAnomaly
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: lost-update, table: public.accounts, txn_name: deposit}
+            exp_annotations:
+              summary: "lost-update on public.accounts (deposit)"
+              description: "IsoWatch saw this less than 10 minutes ago. Count since the collector started: 199. Search your tracing backend for isowatch.anomaly spans: they show the SQL, the requests involved and how to fix it."
+      - eval_time: 24m
+        alertname: IsoWatchAnomaly
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: IsoWatchAnomaly
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: IsoWatchAnomaly
+        exp_alerts: []
+      - eval_time: 56m
+        alertname: IsoWatchAnomaly
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: lost-update, table: public.accounts, txn_name: deposit}
+            exp_annotations:
+              summary: "lost-update on public.accounts (deposit)"
+              description: "IsoWatch saw this less than 10 minutes ago. Count since the collector started: 1. Search your tracing backend for isowatch.anomaly spans: they show the SQL, the requests involved and how to fix it."
 
   # No transactions at all fires IsoWatchSeesNoTransactions after 15 minutes.
   - interval: 1m

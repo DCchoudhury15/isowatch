@@ -55,6 +55,7 @@ func newWebhook(cfg WebhookConfig, logger *zap.Logger, tel *telemetry) *webhook 
 		tel:    tel,
 	}
 	h.w = newWorker(webhookQueue, h.post)
+	tel.droppedNotifications(context.Background(), "webhook", 0)
 	return h
 }
 
@@ -77,7 +78,7 @@ func (h *webhook) notify(ctx context.Context, s seen, a checker.Anomaly) {
 		return
 	}
 	if !h.w.offer(b) {
-		h.tel.droppedNotification(ctx, "webhook")
+		h.tel.droppedNotifications(ctx, "webhook", 1)
 		h.logger.Warn("isowatch webhook queue is full, message dropped", zap.String("issue", s.issue.ID))
 	}
 }

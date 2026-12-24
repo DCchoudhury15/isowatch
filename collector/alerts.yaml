@@ -4,27 +4,39 @@ groups:
   - name: isowatch
     rules:
       # A race really happened in production.
+      #
+      # This asks when the last one happened, not whether a counter grew. A
+      # counter appears with its first anomaly, already at 1, so a rule with
+      # increase() stays quiet the first time a bug happens. It needs an
+      # IsoWatch collector 0.1.1 or newer.
       - alert: IsoWatchAnomaly
-        expr: sum by (kind, table, txn_name) (increase(isowatch_anomalies[10m])) > 0
+        expr: |
+          sum by (kind, table, txn_name) (isowatch_anomalies)
+            and
+          time() - max by (kind, table, txn_name) (isowatch_last_anomaly_timestamp_seconds) < 600
         labels:
           severity: warning
         annotations:
           summary: "{{ $labels.kind }} on {{ $labels.table }} ({{ $labels.txn_name }})"
           description: >-
-            IsoWatch saw this anomaly about {{ $value | humanize }} times in 10 minutes.
-            Search your tracing backend for isowatch.anomaly spans: they show the SQL,
-            the requests involved and how to fix it.
+            IsoWatch saw this less than 10 minutes ago. Count since the collector
+            started: {{ $value }}. Search your tracing backend for isowatch.anomaly
+            spans: they show the SQL, the requests involved and how to fix it.
 
       # Data was lost: a write overwrote changes it never saw.
       - alert: IsoWatchLostWrites
-        expr: sum(increase(isowatch_lost_writes[15m])) > 0
+        expr: |
+          sum by (table) (isowatch_lost_writes)
+            and
+          time() - max by (table) (isowatch_last_lost_write_timestamp_seconds) < 900
         labels:
           severity: critical
         annotations:
-          summary: "IsoWatch counted lost writes"
+          summary: "Lost writes on {{ $labels.table }}"
           description: >-
-            About {{ $value | humanize }} writes were overwritten in 15 minutes by
-            transactions that never saw them. See the IsoWatchAnomaly alerts for where.
+            Less than 15 minutes ago, a write was overwritten by a transaction that
+            never saw it. Count since the collector started: {{ $value }}. See the
+            IsoWatchAnomaly alerts for where.
 
       # IsoWatch is blind: no transaction reached the checker.
       - alert: IsoWatchSeesNoTransactions
