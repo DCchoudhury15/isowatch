@@ -1,52 +1,17 @@
-# Protection
+# Protect it until you fix it
 
-!!! abstract "In short"
+You found a bug, but you cannot fix the code today. IsoWatch can stop the losses until then.
 
-    PostgreSQL's strictest level, SERIALIZABLE, stops every race that IsoWatch finds, but your
-    code must then retry some transactions. IsoWatch can use that level only for the kinds of
-    transaction that have really raced, and do the retries. Protection is off until you turn it on.
+It runs the code that has the bug at PostgreSQL's strictest level, SERIALIZABLE. PostgreSQL then refuses a transaction that would lose
+data, and IsoWatch runs it again. All other code runs as before.
 
-## What happens to each transaction
-
-You give each kind of transaction a name, for example `deposit`. IsoWatch keeps a list of protected
-names. Before each transaction it looks at the list:
-
-```mermaid
-flowchart TB
-    S["mon.Do<br/>named deposit"]:::pg
-    Q("Is deposit protected?"):::iw
-    N["Run at your<br/>normal level"]:::pg
-    P["Run at SERIALIZABLE,<br/>retry if rejected"]:::ok
-    C("Did it race?"):::iw
-    L["Alert. Protect<br/>every name in it"]:::iw
-    D["Nothing to do"]:::pg
-    S --> Q
-    Q -->|no| N
-    Q -->|yes| P
-    N --> C
-    C -->|yes| L
-    C -->|no| D
-    L -.->|"from now on"| Q
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
-    classDef ok fill:#14251a,stroke:#a5d6b2,stroke-width:1.5px,color:#f5f1f8
-```
-
-Everything else keeps running at your normal level.
+Protection is **off** until you turn it on. It works only with the Go library, not with the proxy.
 
 ## Turn it on
 
-<div class="iw-steps" markdown>
-
-1.  **Name your transactions.** One name for each kind of work, not for each request. Only named
-    transactions can be protected.
-
-2.  **Protect the names of each anomaly.** Call `ProtectFrom` where you get the alert.
-
-3.  **Run the work with `Do`.** `Do` starts the transaction, commits it, and retries it when it is protected
-    and PostgreSQL rejects it. With `database/sql`, use `DoSQL`.
-
-</div>
+1. **Give each kind of work a name,** for example `deposit`. Only code with a name can be protected.
+2. **Call `ProtectFrom`** when you get an alert.
+3. **Run your code with `mon.Do`.** It repeats a transaction that PostgreSQL refused. With `database/sql`, use `mon.DoSQL`.
 
 ```go
 var mon *capture.Monitor
@@ -73,92 +38,63 @@ err = mon.Do(ctx, pool, pgx.TxOptions{}, func(tx *capture.Tx) error {
 }, capture.WithName("deposit"))
 ```
 
-`ProtectFrom` returns the names that are new on the list. It also returns whether **every** transaction in the
-circle had a name. If one had none, it cannot be protected, and the race can happen again.
+!!! warning "Your function can run more than once"
 
-With many replicas, let the [collector](../collector.md#protection-from-the-collector) decide what to protect, and let
-every replica read the same list from a table: see
-[Share protection across replicas](../production.md#2-share-protection-across-replicas).
+    Do not send an email, charge a card or call another service inside it. Do that after `Do` has returned.
 
-### Why every transaction in the circle
+If you already know which code has the bug, you do not need to wait for an alert:
 
-PostgreSQL gives the SERIALIZABLE promise only between transactions that **all** use it. If `deposit`
-runs at SERIALIZABLE and `withdraw` does not, `withdraw` can still wipe out a deposit. IsoWatch sees
-all sides of a circle, so it protects all of them.
+```go
+mon.Protect("deposit", "withdraw")
+```
 
-### What a retry looks like
+If your app runs on several servers, they must share the list of names. See
+[Production setup](../production.md#2-share-protection-across-replicas).
+
+## What happens
 
 ```mermaid
-%%{init: {"sequence": {"mirrorActors": false, "actorMargin": 50, "width": 150, "messageFontSize": 16, "actorFontSize": 17, "noteFontSize": 15}}}%%
+%%{init: {"sequence": {"mirrorActors": false, "actorMargin": 50, "width": 150, "messageFontSize": 16, "actorFontSize": 17, "noteFontSize": 15}, "themeVariables": {"actorLineColor": "#8a8594"}}}%%
 sequenceDiagram
     participant A as Your code
     participant I as mon.Do
     participant P as PostgreSQL
-    A->>I: deposit
-    I->>P: BEGIN SERIALIZABLE
-    I->>P: read 100, write 130
-    P-->>I: error 40001
-    Note over I: rolls back, waits a moment
-    I->>P: BEGIN SERIALIZABLE
-    I->>P: read 150, write 180
-    P-->>I: COMMIT
+    A->>I: deposit 30
+    I->>P: read 100, save 130
+    P-->>I: refused (error 40001)
+    Note over I: waits a moment, tries again
+    I->>P: read 150, save 180
+    P-->>I: OK
     I-->>A: OK
 ```
 
-The second try reads the new balance. That is why nothing is lost.
+The second try reads the new balance, so nothing is lost.
 
-`Do` retries on error 40001 (PostgreSQL rejected the transaction) and 40P01 (a deadlock). It waits a
-short, random time that grows with each try, up to 64 ms. It tries again at most `Config.MaxRetries` times, 20 by
-default. After that your code gets the error.
+`Do` tries again up to 20 times. After that, your code gets the error.
 
-!!! danger "Your function can run more than once"
+## What it does not do
 
-    Do not send an email, charge a card or call another service inside it. Do that after `Do` has
-    returned without an error.
+- **It does not stop the first loss.** IsoWatch must see a problem before it can act.
+- **It does not protect code that never had an alert,** even if that code has the same bug.
+- **It does not protect code without a name.**
+- **It does not repeat transactions that you start with `Begin` or `db.BeginTx`.** They run at SERIALIZABLE, but your code must handle error
+  40001 itself.
 
-## What it promises
-
-- **It stops the races it has seen**, between the kinds of transaction it has seen in them.
-- **No update is lost between protected transactions.** In the
-  [test](../results.md#4-does-protection-stop-the-losses), 16 workers lost 16 of 640 additions before
-  IsoWatch noticed, and 0 of 640 after.
-
-What it does not promise:
-
-- **The first one still happens.** IsoWatch must see a race before it can act. Transactions that are
-  already running at that moment finish at their old level.
-- **A name that never raced is not protected**, even if its code could race. The list is based on what
-  happened. It is not a proof that the rest is safe.
-- **A transaction without a name is never protected.**
-- **Only `Do` and `DoSQL` retry.** With `Begin` or `db.BeginTx`, a protected transaction does run at SERIALIZABLE,
-  but your code must handle error 40001.
-- **The proxy does not protect.** It cannot run your code again.
-- **`unexpected` alerts are not acted on.** A stricter level would not have stopped them.
+Protection works only between transactions that **all** use it. If `deposit` and `withdraw` clash, both must be protected. `ProtectFrom` does
+this for you.
 
 ## What it costs
 
-Protected transactions that touch the same row take turns. You pay with retries and waiting.
+Requests that change the same row wait for each other, and some run again.
 
-| Measured | Result |
+| Test | Result |
 |---|---|
-| 16 workers, each transaction on one of 10,000 rows | about 2 retries for every 100 transactions |
-| 16 workers, all on **one** row, no pause | 0.2 to 2.6 retries for each transaction. More when the machine is busy |
-| [The demo](../quickstart.md): 200 deposits on one row, 20 at a time | 2.2 seconds with the bug, 3.5 with protection, 3.4 with `FOR UPDATE` |
+| 16 workers on 10,000 different rows | about 2 repeats for every 100 transactions |
+| 16 workers on **one** row | 0.2 to 2.6 repeats for each transaction |
+| the [demo](../quickstart.md), 200 deposits on one row | 3.5 seconds with protection, 2.2 without |
 
-**Very hot rows can run out of retries.** With all 16 workers on one row, we counted how many calls
-gave up and returned error 40001:
-
-| `MaxRetries` | Runs | Gave up in one run |
-|---|---|---|
-| 20 (the default) | 12 runs of 5,120 calls | 31 to 162, up to about 3 in 100 |
-| 50 | 8 runs of 5,120 calls | 4 to 21 |
-| 200 | 16 runs of 1,280 calls | 0 |
-
-No update was lost in any of these runs. A call that gives up returns an error and changes nothing.
-(PostgreSQL 18.6 in Docker, on a laptop with 12 cores. The highest numbers came while the laptop was
-busy with other work.)
-
-So if many requests change the same row at the same time, raise `MaxRetries`:
+**If many requests change the same row,** 20 tries can be too few. In our test with 16 workers on one row, up to 3 in 100 calls gave up and
+returned error 40001. They changed nothing, so no data was lost. With 200 tries, none gave up:
 
 ```go
 capture.Config{
@@ -167,17 +103,13 @@ capture.Config{
 }
 ```
 
-A longer wait between the tries is not the answer. In an earlier test it did not help, and it made the
-slowest transactions up to 4 times slower.
+[Fixing the code](../recipes/fix-a-race.md) is still better. Most fixes need no repeats.
 
-Better still, [fix the code](../recipes/fix-a-race.md). A relative update or a `FOR UPDATE` needs no retries.
+## Turn it off again
 
-## Protection that ends
+Protection stays on until you call `mon.Unprotect("deposit")`, or until the app restarts.
 
-By default a name stays protected until you call `mon.Unprotect("deposit")`. Without a shared table the
-list is only in memory, so a restart clears it too.
-
-With `ProtectFor`, protection ends by itself:
+It can also end by itself:
 
 ```go
 capture.Config{
@@ -186,32 +118,6 @@ capture.Config{
 }
 ```
 
-The time starts again with each new anomaly. When it is over, the name runs at your normal level
-again.
+The 24 hours start again with each new alert. So if you fixed the bug, protection ends. If you did not, the next alert turns it on again.
 
-- **You fixed the race:** nothing more happens. There is nothing to clean up.
-- **You did not:** IsoWatch sees it again and protects the name again. That costs one more bad result.
-
-The collector has the same setting, [`protection.duration`](../collector.md#protection-from-the-collector).
-
-## Known races
-
-If you already know that two kinds of transaction race, do not wait for the first alert. Protect them
-when the app starts:
-
-```go
-mon.Protect("deposit", "withdraw")
-```
-
-Names that you give to `Protect` have no end, also with `ProtectFor`. `mon.Protected()` lists what is
-protected now.
-
-This is useful for a race that you found in a [test](../testing.md) and cannot fix today.
-
-## Where to go next
-
-<div class="iw-next" markdown>
-[Watch first, then protect <span>A careful way into production</span>](../recipes/watch-then-protect.md)
-[Fix a race <span>So that you do not need protection</span>](../recipes/fix-a-race.md)
-[In production <span>One list for all replicas</span>](../production.md#2-share-protection-across-replicas)
-</div>
+`mon.Protected()` shows what is protected now.

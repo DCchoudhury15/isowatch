@@ -1,18 +1,21 @@
-# How IsoWatch works
+# How it works
 
-!!! abstract "In short"
+PostgreSQL gives every saved version of a row a number. IsoWatch looks at two of these numbers:
 
-    PostgreSQL gives every version of a row a number. IsoWatch notes which number
-    each transaction **read** and which number it **replaced**. When the notes of two
-    transactions contradict each other, one of them overwrote something it never
-    saw. That is a fact from the database, not a guess.
+- the version a transaction **read**,
+- the version it **replaced** when it saved.
 
-## One lost deposit, from start to end
+If the two are different, somebody else changed the row in between, and that change was overwritten.
 
-Two requests add money to the same account, which holds 100. A adds 50, B adds 30.
+A **transaction** is a group of SQL statements that PostgreSQL saves together, from `BEGIN` to
+`COMMIT`. A single statement without `BEGIN` is a transaction too.
+
+## One lost deposit, step by step
+
+An account holds 100. A adds 50 and B adds 30.
 
 ```mermaid
-%%{init: {"sequence": {"mirrorActors": false, "actorMargin": 50, "width": 150, "messageFontSize": 16, "actorFontSize": 17, "noteFontSize": 15}}}%%
+%%{init: {"sequence": {"mirrorActors": false, "actorMargin": 50, "width": 150, "messageFontSize": 16, "actorFontSize": 17, "noteFontSize": 15}, "themeVariables": {"actorLineColor": "#8a8594"}}}%%
 sequenceDiagram
     participant A as Request A
     participant P as PostgreSQL
@@ -21,126 +24,58 @@ sequenceDiagram
     P-->>A: 100, version 760
     B->>P: read the balance
     P-->>B: 100, version 760
-    A->>P: write 150
+    A->>P: save 150
     P-->>A: replaced 760, now 761
-    B->>P: write 130
+    B->>P: save 130
     P-->>B: replaced 761, now 762
     Note over A,B: B read 760 but replaced 761. A's 50 is gone.
 ```
 
-The account ends at 130. It should be 180. Both requests got a success answer.
+B read version 760 but replaced version 761. So B never saw what A saved.
 
-What IsoWatch does while this runs:
+## What IsoWatch does
 
-<div class="iw-steps" markdown>
+1. **It asks for the version numbers.** It adds a few columns to your SQL and removes them from the
+   result. Your code does not see them. [See the SQL](concepts/row-versions.md)
+2. **It writes a short record when a transaction commits.** For example: read version 760, replaced
+   version 761. If the transaction is rolled back, there is no record.
+3. **It compares the records.** It looks for transactions that overwrote or missed each other's
+   changes.
+4. **It sends an alert** with the requests, the SQL and a fix. [Read the alert](concepts/anomalies.md)
+5. **It can protect the code,** if you turn that on. [Protection](concepts/protection.md)
 
-1.  **It asks for the numbers.** To each `SELECT` it adds the version of the row, a
-    hidden column called `xmin`. To each `UPDATE` it adds a `RETURNING` that gives the
-    old and the new version. Your code never sees these extra columns.
-    [Row versions](concepts/row-versions.md)
+## The parts of IsoWatch
 
-2.  **It keeps a record.** When a transaction commits, IsoWatch has a short note: read
-    this row at 760, replaced 761, made 762. If it rolls back, the note is thrown away.
+| Part | What it does |
+|---|---|
+| **Library** | runs inside a Go app and writes the records |
+| **Proxy** | does the same for any other language. It sits between your app and PostgreSQL |
+| **Checker** | compares the records and finds the problems |
+| **Collector** | a separate program with one checker for many apps |
 
-3.  **It puts the transactions in order.** B replaced what A wrote, so B came after A.
-    B read the row before A's write, so B came before A. Both cannot be true.
-    [Lost updates](concepts/lost-update.md)
-
-4.  **It reports the contradiction.** You get the two requests, the SQL and the fix.
-    [What an alert says](concepts/anomalies.md)
-
-5.  **If you want, it protects the code.** From then on, the transactions that raced
-    run at SERIALIZABLE and are retried when PostgreSQL asks.
-    [Protection](concepts/protection.md)
-
-</div>
-
-## The four bugs it finds
-
-<div class="grid cards" markdown>
-
--   **[Lost update](concepts/lost-update.md)**
-
-    Two transactions change the same row. The second one works from an old copy and
-    wipes out the first.
-
--   **[Write skew](concepts/write-skew.md)**
-
-    Two transactions each check a rule, then change *different* rows. Each check was
-    right. Together they break the rule.
-
--   **[Stale count](concepts/phantoms.md)**
-
-    A counter is computed with `count(*)` while someone else is adding a row. The count
-    misses it, and the wrong number is saved.
-
--   **[Double booking](concepts/phantoms.md#check-then-insert)**
-
-    Two transactions look for a booking, both find none, and both insert one.
-
-</div>
-
-## Where the checking runs
-
-The part that takes notes is always close to your app. The part that compares them
-can be in three places.
-
-```mermaid
-flowchart LR
-    G["Go app<br/>with the library"]:::iw
-    X["App in any<br/>language"]:::pg
-    R["IsoWatch proxy"]:::iw
-    D[("PostgreSQL 18")]:::pg
-    C["IsoWatch collector<br/>compares the records"]:::iw
-    T["Alerts, metrics,<br/>your tracing tool"]:::pg
-    G --> D
-    X --> R --> D
-    G -.->|records| C
-    R -.->|records| C
-    C --> T
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
-```
+The checker can run in three places:
 
 | Where | Good for |
 |---|---|
-| **Inside your app** (`capture.NewCheckerSink`) | tests, staging, one small service |
-| **Inside the proxy** (its default) | apps in any language, behind one proxy |
-| **In the collector** (`capture.NewOTLPSink`, or the proxy with `-sink otlp`) | production, many replicas, many services |
+| in your Go app | tests, or one small service |
+| in the proxy | one app in any language |
+| in the [collector](collector.md) | production, with several servers or services |
 
-One checker has to see both sides of a race. So with several replicas, let them all
-send to [one collector](collector.md).
+One checker must see both requests. So if your app runs on several servers, send all records to one
+collector.
 
-## Three things to know before you rely on it
+## What to know before you use it
 
-- **It sees what happened, not what could happen.** The first lost write is lost.
-  IsoWatch tells you about it. To find races before production, use it in
-  [tests](testing.md) and load tests.
-- **It can miss a race.** It reports only what the version numbers prove. When it is not sure it can add
-  its columns safely, it runs your statement exactly as written and does not
-  follow it. The [coverage report](adopting.md#4-check-what-isowatch-can-see) lists those
-  statements.
-- **It needs PostgreSQL 18.** Older versions cannot say which version an `UPDATE`
-  replaced.
+- **The first loss still happens.** IsoWatch sees what happened, not what could happen. To find
+  problems before production, use it in [tests](testing.md).
+- **It can miss a problem.** If it is not sure that it can change a statement safely, it leaves it alone.
+  A [report](adopting.md#4-check-what-isowatch-can-see) shows you which statements those are.
+- **It needs PostgreSQL 18.** Older versions do not say which version a write replaced.
 
-## Privacy
+## Your data stays private
 
-IsoWatch records versions and keys, never the values in your columns.
+IsoWatch does not store the values in your tables.
 
-- **SQL** is kept without its values: `WHERE id = 42` becomes `WHERE id = $1`.
-- **Primary keys** are stored as a short hash, so equal keys still match but the real key
-  never leaves your app. If your keys are not sensitive, `KeyMode: capture.RawKeys`
-  shows them as they are, which makes alerts easier to read.
-
-## Words used on these pages
-
-| Word | Meaning |
-|---|---|
-| **transaction** | the statements between `BEGIN` and `COMMIT`. A statement on its own is a transaction too |
-| **isolation level** | how much a transaction may notice of the others. READ COMMITTED is PostgreSQL's default, SERIALIZABLE is the strictest |
-| **row version** | PostgreSQL never changes a row in place. Each write makes a new version |
-| **anomaly** | a result that could not happen if the transactions ran one after another |
-| **trace** | the record of one request in a tracing tool such as Jaeger |
-
-More are in the [Glossary](reference/glossary.md). Words with a dotted line explain
-themselves when you point at them.
+- **SQL** is kept without values. `WHERE id = 42` becomes `WHERE id = $1`.
+- **Primary keys** are stored as a short code (a hash), not as the real key. To see real keys in alerts,
+  set `KeyMode: capture.RawKeys`.

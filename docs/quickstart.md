@@ -1,45 +1,41 @@
-# Quickstart
+# Try it in 5 minutes
 
-!!! abstract "In short"
+You start a small demo bank that has a bug. You send it 200 deposits at once. Most of them
+disappear, and IsoWatch counts how many.
 
-    You start a tiny bank with a bug in it, send it 200 deposits at once, and
-    watch 183 of them disappear. IsoWatch counts exactly 183. Then you run the
-    fixed code, and it stays quiet. This takes about 5 minutes.
+## 1. Start the bank
 
-Pick one way. The first shows alerts in your terminal. The second also shows
-each lost deposit in a tracing tool, [Jaeger](https://www.jaegertracing.io/).
+Pick one way.
 
 === "With Go"
 
-    You need Go 1.26 or newer, a C compiler (such as `gcc`), and Docker for the
-    database.
+    You need Go 1.26, a C compiler (such as `gcc`) and Docker.
 
     ```bash
     git clone https://github.com/DCchoudhury15/isowatch
     cd isowatch
-    make db                  # PostgreSQL 18 on port 55432
-
+    make db
     cd examples/bank
-    go run . serve           # the bank, with IsoWatch inside
+    go run . serve
     ```
 
-    The first build takes about a minute, because it compiles PostgreSQL's own SQL
-    parser. Leave it running, and open a second terminal in the same folder.
+    `make db` starts PostgreSQL 18. The first `go run` takes about a minute.
+
+    Leave it running. Open a second terminal in the same folder.
 
 === "With Docker only"
 
     ```bash
     git clone https://github.com/DCchoudhury15/isowatch
     cd isowatch
-    make demo-up             # PostgreSQL 18, Jaeger, the collector and the bank
+    make demo-up
     ```
 
-    The first run builds the images and takes a few minutes.
+    The first start takes a few minutes.
 
-## 1. Lose some money
+## 2. Send 200 deposits
 
-The bank's `/deposit` does what a lot of code does: it reads the balance, adds the
-amount, and writes the result back.
+The bank reads the balance, adds 1, and saves the result. Many apps do it this way.
 
 === "With Go"
 
@@ -53,6 +49,8 @@ amount, and writes the result back.
     make demo-load
     ```
 
+You see something like this:
+
 ```text
 200 deposits of 1 succeeded in 2.162s
   balance should be: 200
@@ -65,23 +63,21 @@ IsoWatch saw: map[lost-update:199 write-skew:1]
 IsoWatch counted lost writes: 183
 ```
 
-All 200 requests got a success answer. The account holds 17. Your numbers will be a
-little different, but the two counts of lost deposits always match.
+All 200 deposits got "OK", but only 17 are in the account. The bank lost 183, and IsoWatch counted
+183. Your numbers will be a little different, but the two counts always match.
+
+The line about doctors is a second bug, called [write skew](concepts/write-skew.md).
 
 ??? note "Why 199 alerts for 183 lost deposits?"
 
-    An alert is one circle between transactions. One stale write can form a circle
-    with several others, so there are often more alerts than lost writes. In the
-    collector they are grouped: one bug is one issue.
+    One bad write can clash with several others, and each clash is one alert. So there are often more
+    alerts than lost writes.
 
-The line about doctors is a second bug, called [write skew](concepts/write-skew.md).
-Two doctors both saw that the other one was on call, and both went home.
-
-## 2. Read an alert
+## 3. Look at an alert
 
 === "With Go"
 
-    Look at the terminal where the bank runs. Each alert looks like this:
+    Look at the terminal where the bank runs:
 
     ```text
     ANOMALY lost-update: Lost update on public.accounts(1): a transaction wrote this row
@@ -95,18 +91,15 @@ Two doctors both saw that the other one was on call, and both went home.
 
 === "With Docker only"
 
-    Open [localhost:16686](http://localhost:16686), pick the service `isowatch`
-    and click **Find Traces**. Every result is a request with an alert. Inside each
-    one is a span called `isowatch.anomaly`, with the SQL, the fix, and links to the
-    other requests.
+    Open [localhost:16686](http://localhost:16686). Pick the service `isowatch` and click
+    **Find Traces**. Open any result and look for `isowatch.anomaly`. It holds the SQL and the fix.
 
-Read it from the top: one deposit read version 1190954. Another deposit replaced
-that version with 1190955. Then the first one replaced 1190955, which it had never
-read. [What an alert says](concepts/anomalies.md) explains every line.
+In plain words: deposit `2d1e6c52` read the balance. Then deposit `667c2eeb` changed it. Then
+`2d1e6c52` saved its own number over that change, without ever seeing it.
 
-## 3. Run the fixed code
+## 4. Run the fixed code
 
-`/deposit-safe` is the same code with `FOR UPDATE` added to the `SELECT`.
+The fixed code locks the row when it reads it.
 
 === "With Go"
 
@@ -121,25 +114,20 @@ read. [What an alert says](concepts/anomalies.md) explains every line.
     ```
 
 ```text
-200 deposits of 1 succeeded in 3.444s
   balance should be: 200
   balance is:        200
   deposits lost:     0
-
-doctors still on call: [bob] (should never be empty)
 
 IsoWatch saw: map[]
 IsoWatch counted lost writes: 0
 ```
 
-Nothing is lost, and IsoWatch says nothing. It took a little longer, because the
-deposits now wait for each other.
+Nothing is lost, and there are no alerts.
 
-## 4. Let IsoWatch step in
+## 5. Let IsoWatch protect the bad code
 
-This runs the buggy code again. This time IsoWatch protects it: after the first
-lost deposit it runs the deposits at PostgreSQL's strictest level, SERIALIZABLE,
-and retries the ones PostgreSQL rejects.
+This runs the code with the bug again. After the first lost deposit, IsoWatch makes PostgreSQL stricter
+for deposits, and repeats the ones that PostgreSQL refuses.
 
 === "With Go"
 
@@ -154,40 +142,30 @@ and retries the ones PostgreSQL rejects.
     ```
 
 ```text
-200 deposits of 1 succeeded in 3.485s
   balance should be: 200
   balance is:        181
   deposits lost:     19
 
-IsoWatch saw: map[lost-update:20 write-skew:1]
-IsoWatch counted lost writes: 19
 IsoWatch protected: [auto-deposit auto-leave] (retries: 1044)
 ```
 
-The first 19 were already on their way. After that, none is lost.
-[Protection](concepts/protection.md) explains what this promises and what it costs.
+The first 19 were lost before IsoWatch could react. After that, none was lost. See
+[Protect it until you fix it](concepts/protection.md).
 
-## Stop it
+## 6. Stop the demo
 
 === "With Go"
 
-    Press Ctrl+C in the bank's terminal, then:
+    Press Ctrl+C in the first terminal. Then:
 
     ```bash
-    make -C ../.. db-stop    # stops and removes the test database
+    make -C ../.. db-stop
     ```
 
 === "With Docker only"
 
     ```bash
-    make demo-down           # stops everything and removes the demo's data
+    make demo-down
     ```
 
-## Now your own app
-
-<div class="iw-next" markdown>
-[Go apps <span>pgx, database/sql, GORM, sqlx</span>](adopting.md)
-[Any other language <span>Change the connection string</span>](proxy.md)
-[Your tests <span>Fail when a race really happens</span>](testing.md)
-[How it works <span>Read this once, it is short</span>](how-it-works.md)
-</div>
+This also deletes the demo's data.

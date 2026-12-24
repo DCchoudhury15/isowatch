@@ -1,133 +1,91 @@
-# Install IsoWatch
+# Install
 
-!!! abstract "In short"
+What you install depends on your app:
 
-    A Go app gets a **library**. An app in any other language gets a **proxy**. Both can
-    check for races on their own. Add the **collector** when you have more than one replica
-    or service. You need PostgreSQL 18.
+| Your app | Install |
+|---|---|
+| Go | the [Go library](#go-library) |
+| any other language | the [proxy](#proxy) |
+| several servers or services | also the [collector](#collector) |
 
-## Pick what to install
+You need **PostgreSQL 18 or newer**. For [tests](testing.md), only the test database has to be version 18.
 
-```mermaid
-flowchart TB
-    Q(["Is the app<br/>written in Go?"]):::pg
-    L["Go library<br/>inside your app"]:::iw
-    P["Proxy<br/>in front of PostgreSQL"]:::iw
-    M(["More than one replica,<br/>service or proxy?"]):::pg
-    C["Add one collector<br/>it checks them all"]:::iw
-    N["Nothing more<br/>it checks by itself"]:::ok
-    Q -->|yes| L --> M
-    Q -->|no| P --> M
-    M -->|yes| C
-    M -->|no| N
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
-    classDef ok fill:#14251a,stroke:#a5d6b2,stroke-width:1.5px,color:#f5f1f8
-```
+## Go library
 
-| Part | What it does | How you get it |
-|---|---|---|
-| [Go library](#the-go-library) | records what each transaction of your app read and wrote | `go get` |
-| [Proxy](#the-proxy) | does the same for any language, between the app and PostgreSQL | Docker image, `go install`, source |
-| [Collector](#the-collector) | checks the transactions of all apps together, sends alerts and metrics | Docker image, binary, source, or a part of your own collector |
-
-Want to see it work before you install anything? The [Quickstart](quickstart.md) runs a demo.
-
-## What you need
-
-| | Library | Proxy | Collector |
-|---|---|---|---|
-| **PostgreSQL 18 or newer** | yes | yes | not itself |
-| **Go 1.26 or newer** | yes | only to build it | only to build it |
-| **A C compiler**, such as `gcc` | yes | only to build it | no |
-| **Your app** | pgx v5 or `database/sql` | any language | sends to it with the library or the proxy |
-
-- **Why PostgreSQL 18?** IsoWatch asks each write which row version it replaced, with
-  `RETURNING old.xmin`. Older versions do not have that. For [tests](testing.md), only the
-  test database has to be 18.
-- **Which Go drivers?** [pgx v5](https://github.com/jackc/pgx), or `database/sql` with
-  pgx's stdlib driver or lib/pq. That includes GORM and sqlx.
-
-??? note "Why a C compiler?"
-
-    IsoWatch reads SQL with PostgreSQL's own parser
-    ([pg_query_go](https://github.com/pganalyze/pg_query_go)), which is C code. So the library
-    and the proxy need cgo. A build with `CGO_ENABLED=0` fails with
-    `undefined: pg_query.Parse`.
-
-    The first build compiles the parser and takes about a minute. Later builds are cached.
-    The collector is pure Go and needs none of this.
-
-## The Go library
+You need Go 1.26 and a C compiler, such as `gcc`.
 
 ```bash
 go get github.com/DCchoudhury15/isowatch/capture@latest
 ```
 
-Then follow [Add IsoWatch to a Go app](adopting.md). It takes a few lines of code.
+It works with [pgx v5](https://github.com/jackc/pgx) and with `database/sql` (pgx's driver or `lib/pq`). GORM and
+sqlx use `database/sql`, so they work too.
 
-## The proxy
+Next: [Go apps](adopting.md).
 
-=== "Docker image"
+??? note "Why do I need a C compiler?"
+
+    IsoWatch reads SQL with PostgreSQL's own parser, which is written in C. The first build takes about a
+    minute. After that it is cached.
+
+    If you build with `CGO_ENABLED=0`, you get the error `undefined: pg_query.Parse`.
+
+## Proxy
+
+=== "Docker"
 
     ```bash
-    export PGPASSWORD=...          # the password of the -dsn user
+    export PGPASSWORD=...
     docker run --rm -p 6432:6432 -p 9187:9187 -e PGPASSWORD \
       -e ISOWATCH_DSN='postgres://isowatch@db.internal:5432/app' \
       ghcr.io/dcchoudhury15/isowatch-proxy:latest \
       -upstream db.internal:5432 -watch-all -http :9187
     ```
 
-    Apps connect to port 6432. Port 9187 shows the counters.
+    Your app connects to port 6432. Port 9187 shows the numbers.
 
 === "go install"
+
+    You need Go 1.26 and a C compiler.
 
     ```bash
     go install github.com/DCchoudhury15/isowatch/cmd/isowatch-proxy@latest
     ```
-
-    It needs a C compiler to build, like the library.
 
 === "From source"
 
     ```bash
     git clone https://github.com/DCchoudhury15/isowatch
     cd isowatch
-    make proxy         # build/isowatch-proxy
-
-    # or the image
-    docker build -f docker/proxy.Dockerfile -t isowatch-proxy .
+    make proxy
     ```
 
-[The proxy](proxy.md) shows how to start it and how to connect your app.
+    The program is then in `build/isowatch-proxy`.
 
-## The collector
+Next: [Any other language](proxy.md).
 
-It is an OpenTelemetry Collector with the IsoWatch processor in it. **Run one copy**, not
-several: one checker [has to see every transaction](collector.md#run-one-checker-see-every-transaction).
+## Collector
 
-=== "Docker image"
+The collector checks the records of all your apps in one place. Run **one** copy of it.
+
+=== "Docker"
 
     ```bash
     docker run --rm -p 4317:4317 -p 4318:4318 -p 8888:8888 -p 13133:13133 \
       ghcr.io/dcchoudhury15/isowatch-collector:latest
     ```
 
-    The config in the image checks the transactions and prints each alert to the log. To send
-    alerts on to your tracing tool, or to turn on the webhook or protection, mount your own
-    file over it:
+    It writes each alert to its log. To use your own settings, add your file:
 
     ```bash
     docker run --rm -p 4318:4318 -p 8888:8888 -p 13133:13133 \
       -v "$PWD/config.yaml:/etc/isowatch/config.yaml:ro" \
-      -e ISOWATCH_WEBHOOK_URL \
       ghcr.io/dcchoudhury15/isowatch-collector:0.1.0
     ```
 
-=== "Binary"
+=== "Download"
 
-    Each [release](https://github.com/DCchoudhury15/isowatch/releases) has the collector for
-    Linux and macOS, on amd64 and arm64.
+    There is a [release](https://github.com/DCchoudhury15/isowatch/releases) for Linux and macOS (amd64 and arm64).
 
     ```bash
     v=0.1.0
@@ -140,19 +98,14 @@ several: one checker [has to see every transaction](collector.md#run-one-checker
     ./isowatch-collector --config config.yaml
     ```
 
-    The archive has the binary, the license and an example config with comments.
-
-    ??? note "macOS blocks the file"
-
-        The binaries are not signed for macOS. A file you downloaded with a browser may be
-        blocked. `xattr -d com.apple.quarantine isowatch-collector` allows it to run. Files
-        downloaded with `curl` are not blocked.
+    If macOS blocks a file that you downloaded with a browser, run
+    `xattr -d com.apple.quarantine isowatch-collector`.
 
 === "Kubernetes"
 
     ```yaml title="part of a Deployment"
     spec:
-      replicas: 1            # one checker sees everything
+      replicas: 1            # only one copy
       strategy:
         type: Recreate       # never two copies during an update
       template:
@@ -179,69 +132,53 @@ several: one checker [has to see every transaction](collector.md#run-one-checker
     ```bash
     git clone https://github.com/DCchoudhury15/isowatch
     cd isowatch
-    make collector     # collector/build/isowatch-collector
-
-    # or the image
-    docker build -f docker/collector.Dockerfile -t isowatch-collector .
+    make collector
     ```
 
-    `make help` lists the other tasks, such as the tests and the demo.
+    The program is then in `collector/build/isowatch-collector`.
 
 === "In your own collector"
 
-    If you already build a collector with the
-    [OpenTelemetry Collector Builder](https://opentelemetry.io/docs/collector/custom-collector/)
-    (ocb), add the processor to your builder config:
+    If you build your own OpenTelemetry Collector with
+    [ocb](https://opentelemetry.io/docs/collector/custom-collector/), add the IsoWatch processor:
 
     ```yaml title="builder-config.yaml"
     processors:
       - gomod: github.com/DCchoudhury15/isowatch/processor/isowatchprocessor v0.1.0
     ```
 
-    IsoWatch is built and tested with collector components v0.162.0 (v1.68.0 for the stable
-    modules). Use the same versions, or expect to fix version conflicts. Then put `isowatch`
-    first in your traces pipeline, before `batch` and any sampling.
+    It is tested with collector components v0.162.0. Put `isowatch` first in your traces pipeline.
 
-The ports of the image:
+The ports:
 
-| Port | What it is for |
+| Port | Used for |
 |---|---|
-| 4317 | transactions from your apps, as OTLP over gRPC |
-| 4318 | the same over HTTP. `capture.NewOTLPSink` and the proxy use this one |
-| 8888 | the `isowatch_*` metrics for Prometheus, at `/metrics`. See [Metrics and alerts](alerts.md) |
-| 13133 | health check. `GET /` returns 200 when the collector is ready |
+| 4318 | records from your apps, over HTTP. The library and the proxy use this one |
+| 4317 | records from your apps, over gRPC |
+| 8888 | [metrics](alerts.md) for Prometheus, at `/metrics` |
+| 13133 | health check. It answers 200 when the collector is ready |
 
-??? note "Write your own config"
-
-    Start from [collector/config.yaml](../collector/config.yaml), which lists every option. It
-    does not open ports 8888 and 13133 to other machines. If you want those, copy the
-    `health_check` extension and the `metrics` part of `service.telemetry` from the config of
-    the image ([docker/collector-config.yaml](../docker/collector-config.yaml)).
-
-    Put secrets in environment variables and use `${env:NAME}` in the file.
+Next: [The collector](collector.md).
 
 ## Check that it works
 
 === "Library"
 
-    Run a few requests, then print the report:
+    Send a few requests to your app. Then print the report:
 
     ```go
     fmt.Print(mon.CoverageReport())
     ```
 
-    The first line says how many statements IsoWatch followed, for example
-    `isowatch: tracked 86% of statements on watched tables (80 of 92)`.
+    It starts with a line like `isowatch: tracked 86% of statements on watched tables (80 of 92)`.
 
 === "Proxy"
-
-    Send a few requests through the proxy, then:
 
     ```bash
     curl -s localhost:9187/stats
     ```
 
-    `Tracked` counts the statements IsoWatch followed. `Desyncs` must be 0.
+    `Tracked` should go up when your app runs SQL. `Desyncs` should be 0.
 
 === "Collector"
 
@@ -250,25 +187,12 @@ The ports of the image:
     curl -s localhost:8888/metrics | grep isowatch
     ```
 
-    The first answers `"status":"Server available"`. In the second, `isowatch_transactions`
-    appears and grows as soon as an app sends its first transaction.
+    The first one says `Server available`. In the second, `isowatch_transactions` appears when the first
+    record arrives.
 
-## Versions and images
+## Versions
 
-- The library, the processor and the images of one release have the same version.
-  The [Changelog](changelog.md) lists what changed.
-- Image tags: one per release (`0.1.0`), and `latest` for the newest release that is not a
-  pre-release. **Use a fixed version in production.**
-- Both images run on linux/amd64 and linux/arm64.
-- They are built on distroless, run as user 65532 (not root) and have no shell. So the
-  collector image has no Docker `HEALTHCHECK`: point the HTTP check of your platform at
-  port 13133.
-
-## Where to go next
-
-<div class="iw-next" markdown>
-[Add IsoWatch to a Go app <span>Wrap the pool, see what it can follow</span>](adopting.md)
-[Watch any app through the proxy <span>Change the connection string</span>](proxy.md)
-[Run the collector <span>One checker for many apps</span>](collector.md)
-[Use it in tests first <span>Only the test database needs PostgreSQL 18</span>](testing.md)
-</div>
+- Use a fixed version such as `0.1.0` in production, not `latest`.
+- The library, the proxy and the collector of one release have the same version number. See the
+  [changelog](changelog.md).
+- The images run on amd64 and arm64. They do not run as root, and they have no shell.

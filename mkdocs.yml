@@ -48,18 +48,13 @@ theme:
         icon: material/weather-night
         name: Switch to dark mode
   features:
-    - navigation.tabs
-    - navigation.sections
-    - navigation.path
     - navigation.top
     - navigation.footer
-    - navigation.indexes
     - navigation.instant
     - navigation.instant.progress
     - search.suggest
     - search.highlight
     - content.code.copy
-    - content.action.edit
     - content.tooltips
     - content.tabs.link
     - toc.follow
@@ -84,9 +79,12 @@ markdown_extensions:
   - md_in_html
   - tables
   - toc:
+      title: On this page
       permalink: true
+      toc_depth: 2
   - pymdownx.details
   - pymdownx.highlight:
+      pygments_lang_class: true
       anchor_linenums: true
   - pymdownx.inlinehilite
   - pymdownx.snippets:
@@ -111,46 +109,44 @@ validation:
   anchors: warn
 
 nav:
-  - Home: index.md
-  - Quickstart: quickstart.md
-  - Concepts:
-      - how-it-works.md
-      - Row versions: concepts/row-versions.md
-      - Lost updates: concepts/lost-update.md
+  - Start here:
+      - What is IsoWatch?: index.md
+      - Try it in 5 minutes: quickstart.md
+      - How it works: how-it-works.md
+  - The bugs it finds:
+      - Lost update: concepts/lost-update.md
       - Write skew: concepts/write-skew.md
-      - Counts and double bookings: concepts/phantoms.md
-      - What an alert says: concepts/anomalies.md
-      - Protection: concepts/protection.md
-  - Guides:
-      - Add it to your app:
-          - Install: install.md
-          - Go apps: adopting.md
-          - Any language, the proxy: proxy.md
-          - Tests and CI: testing.md
-      - Run it:
-          - In production: production.md
-          - The collector: collector.md
-          - Metrics and alerts: alerts.md
-  - Recipes:
-      - recipes/index.md
-      - Fix a race you were alerted about: recipes/fix-a-race.md
-      - Watch first, then protect: recipes/watch-then-protect.md
-      - Add it to a GORM or sqlx app: recipes/gorm-sqlx.md
-      - Watch a Rails or Django app: recipes/rails-django.md
-      - Fail a pull request that adds a race: recipes/ci.md
-  - Reference:
-      - Limitations: limitations.md
-      - Glossary: reference/glossary.md
-      - Configuration: reference/configuration.md
-      - Command line: reference/cli.md
+      - Wrong counts and double bookings: concepts/phantoms.md
+  - Add it to your app:
+      - Install: install.md
+      - Go apps: adopting.md
+      - GORM and sqlx: recipes/gorm-sqlx.md
+      - Any other language: proxy.md
+      - Rails and Django: recipes/rails-django.md
+      - Go tests: testing.md
+      - GitHub Actions: recipes/ci.md
+  - When you get an alert:
+      - Read the alert: concepts/anomalies.md
+      - Fix the bug: recipes/fix-a-race.md
+      - Protect it until you fix it: concepts/protection.md
+  - Run it in production:
+      - Go live step by step: recipes/watch-then-protect.md
+      - Production setup: production.md
+      - The collector: collector.md
+      - Metrics and alerts: alerts.md
+  - Look something up:
+      - What it cannot see: limitations.md
+      - Which SQL it can follow: reference/sql.md
+      - What it adds to your SQL: concepts/row-versions.md
+      - Settings: reference/configuration.md
+      - Commands: reference/cli.md
       - Spans and metrics: reference/spans-and-metrics.md
       - Go packages: reference/go-packages.md
-  - Project:
-      - Results: results.md
-      - Background:
-          - Is this a real problem?: market-validation.md
-          - How people fix it today: solutions-landscape.md
-          - Prior art: prior-art.md
-      - Releases:
-          - Changelog: changelog.md
-          - Releasing: releasing.md
+      - Word list: reference/glossary.md
+  - About the project:
+      - Test results: results.md
+      - Is this a real problem?: market-validation.md
+      - How people fix it today: solutions-landscape.md
+      - Similar tools: prior-art.md
+      - Changelog: changelog.md
+      - Making a release: releasing.md

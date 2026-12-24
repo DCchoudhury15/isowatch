@@ -1,108 +1,63 @@
-# Find races in tests and CI
+# Go tests
 
-!!! abstract "In short"
+With the package `isowatchtest`, `go test` fails when two calls of your code lose data. The message shows the
+SQL and the fix.
 
-    The `isowatchtest` package makes `go test` fail when two calls of your code race and lose
-    data. The message shows the SQL that raced and how to fix it. Only the **test** database
-    has to be PostgreSQL 18.
+Only the **test** database has to be PostgreSQL 18. Production can be older.
 
-## What a test does
+## 1. Start a test database
 
-```mermaid
-flowchart TB
-    N["New: watch the tables,<br/>open all connections"]:::iw
-    W["Concurrently: 20 calls<br/>wait at a barrier"]:::pg
-    A["Call 1"]:::a
-    B["Call 2 ... 20"]:::b
-    D[("PostgreSQL 18")]:::pg
-    K["The test ends: did two<br/>calls contradict each other?"]:::iw
-    F["Test fails,<br/>with the SQL and a fix"]:::bad
-    O["Test passes"]:::ok
-    N --> W
-    W -->|same moment| A --> D
-    W -->|same moment| B --> D
-    D -->|row versions| K
-    K -->|yes| F
-    K -->|no| O
-    classDef a fill:#2a2013,stroke:#f3bf73,stroke-width:1.5px,color:#f5f1f8
-    classDef b fill:#12242c,stroke:#85cbe8,stroke-width:1.5px,color:#f5f1f8
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
-    classDef bad fill:#2e1216,stroke:#ff6a62,stroke-width:1.5px,color:#f5f1f8
-    classDef ok fill:#14251a,stroke:#a5d6b2,stroke-width:1.5px,color:#f5f1f8
+```bash
+docker run -d --name pg18 -p 55432:5432 -e POSTGRES_PASSWORD=postgres postgres:18
 ```
 
-You do not check the balance yourself. The test finds the race, not the wrong number.
+## 2. Get the package
 
-## What you need
+```bash
+go get github.com/DCchoudhury15/isowatch/isowatchtest@latest
+```
 
-- **PostgreSQL 18 for the tests.** Production can stay on an older version. The races in your
-  code are the same.
-- **Go 1.26 and a C compiler**, as for the [library](install.md#what-you-need).
-- **Your code runs through the monitor**: with `m.Do`, `m.Begin`, or a pool wrapped with
-  `m.Wrap(pool)`. What runs straight on the plain pool is not seen.
+You need Go 1.26 and a C compiler.
 
-## Your first test
+## 3. Write the test
 
-<div class="iw-steps" markdown>
+This test runs 20 deposits at the same moment:
 
-1.  **Start a test database.**
+```go title="deposit_test.go"
+import (
+    "testing"
 
-    ```bash
-    docker run -d --name pg18 -p 55432:5432 -e POSTGRES_PASSWORD=postgres postgres:18
-    ```
+    "github.com/jackc/pgx/v5"
 
-2.  **Get the package.**
+    "github.com/DCchoudhury15/isowatch/capture"
+    "github.com/DCchoudhury15/isowatch/isowatchtest"
+)
 
-    ```bash
-    go get github.com/DCchoudhury15/isowatch/isowatchtest@latest
-    ```
+func TestDeposit(t *testing.T) {
+    pool := testPool(t) // your own helper, see below
 
-3.  **Write the test.** `testPool` is your own helper. It connects to the test database and
-    creates the tables.
+    m := isowatchtest.New(t, pool, isowatchtest.Tables("accounts"))
 
-    ```go title="deposit_test.go"
-    import (
-        "testing"
-
-        "github.com/jackc/pgx/v5"
-
-        "github.com/DCchoudhury15/isowatch/capture"
-        "github.com/DCchoudhury15/isowatch/isowatchtest"
-    )
-
-    func TestDeposit(t *testing.T) {
-        pool := testPool(t)
-
-        m := isowatchtest.New(t, pool, isowatchtest.Tables("accounts"))
-
-        isowatchtest.Concurrently(t, 20, func(i int) error {
-            return m.Do(t.Context(), pool, pgx.TxOptions{}, func(tx *capture.Tx) error {
-                var balance int
-                err := tx.QueryRow(t.Context(),
-                    "SELECT balance FROM accounts WHERE id = 1").Scan(&balance)
-                if err != nil {
-                    return err
-                }
-                _, err = tx.Exec(t.Context(),
-                    "UPDATE accounts SET balance = $1 WHERE id = 1", balance+1)
+    isowatchtest.Concurrently(t, 20, func(i int) error {
+        return m.Do(t.Context(), pool, pgx.TxOptions{}, func(tx *capture.Tx) error {
+            var balance int
+            err := tx.QueryRow(t.Context(),
+                "SELECT balance FROM accounts WHERE id = 1").Scan(&balance)
+            if err != nil {
                 return err
-            }, capture.WithName("deposit"))
-        })
-    }
-    ```
+            }
+            _, err = tx.Exec(t.Context(),
+                "UPDATE accounts SET balance = $1 WHERE id = 1", balance+1)
+            return err
+        }, capture.WithName("deposit"))
+    })
+}
+```
 
-4.  **Run it.**
+Your code must run through `m`: use `m.Do`, `m.Begin` or `m.Wrap(pool)`. If your code needs a
+`*capture.Monitor`, give it `m.Monitor`.
 
-    ```bash
-    ISOWATCH_TEST_DSN=postgres://postgres:postgres@localhost:55432/postgres go test ./...
-    ```
-
-</div>
-
-If your code takes a `*capture.Monitor`, for example in a server struct, pass `m.Monitor`.
-
-??? note "A testPool to copy"
+??? note "A testPool you can copy"
 
     ```go
     func testPool(t *testing.T) *pgxpool.Pool {
@@ -129,23 +84,22 @@ If your code takes a `*capture.Monitor`, for example in a server struct, pass `m
     }
     ```
 
-    It drops the table, so use it only on a test database. When tests run at the same time,
-    give each one its own schema: set `search_path` on the pool.
-    [bank_test.go](../examples/bank/bank_test.go) shows how.
+    It deletes the table `accounts`. Use it only on a test database. If your tests run at the same time, give each
+    one its own schema, as in [bank_test.go](../examples/bank/bank_test.go).
 
-## What a failure looks like
+## 4. Run it
 
-The test above has a bug: it reads the balance, then writes it back. This is its real output:
+```bash
+ISOWATCH_TEST_DSN=postgres://postgres:postgres@localhost:55432/postgres go test ./...
+```
+
+The test above has a bug, so it fails:
 
 ```text
 --- FAIL: TestDeposit (0.16s)
     deposit_test.go:42: IsoWatch saw 19 isolation anomalies (19 lost-update) that this test did not expect.
-        Each one is a race that really happened in this test: PostgreSQL returned the row versions that prove it.
 
         1) lost-update, 19 times, between transactions named "deposit"
-           Lost update on public.accounts(1): a transaction wrote this row based on an old read and
-           replaced 1 newer version(s) it never saw.
-           Rows: public.accounts(1)
            What happened (one example):
              deposit (txn dfa8c6d1)  read      public.accounts(1) version 1226344
                SELECT balance FROM accounts WHERE id = $1
@@ -156,161 +110,65 @@ The test above has a bug: it reads the balance, then writes it back. This is its
              deposit (txn dfa8c6d1)  replaced  public.accounts(1) version 1226430
                UPDATE accounts SET balance = $1 WHERE id = $2
            Fix: Lock the rows when you read them: add FOR UPDATE to "SELECT balance FROM accounts WHERE
-           id = $1". Or write it as one relative update (for example SET balance = balance + $1) instead
-           of reading and then writing. Or run these transactions at REPEATABLE READ or SERIALIZABLE and
-           retry when PostgreSQL returns error 40001.
-           18 more like this one (same kind, transaction names and SQL).
+           id = $1". Or write it as one relative update ...
 
         IsoWatch counted 19 lost write(s): changes that were overwritten by a transaction that never saw them.
-
-        IsoWatch checked 20 committed transaction(s) and tracked 40 statement(s).
-
-        Next: apply the fix above and run the test again.
-        If this test is meant to show the race, call m.ExpectAnomaly(isowatchtest.LostUpdate).
-        If the race is acceptable, pass isowatchtest.IgnoreNames("deposit") or isowatchtest.IgnoreTables("accounts") to isowatchtest.New.
 ```
 
-Read it in this order:
+This output is shortened. 19 of the 20 deposits were lost. Add `FOR UPDATE` to the `SELECT`, and the test passes.
 
-1. **What happened**: one deposit read version 1226344. Another one replaced it with 1226430.
-   Then the first replaced 1226430, which it had never read.
-2. **Fix**: what to change, with your own SQL in it.
-3. **Lost writes**: 19 of the 20 deposits are gone.
+[Fix the bug](recipes/fix-a-race.md) shows all fixes. [GitHub Actions](recipes/ci.md) shows how to run this test on
+every pull request.
 
-A bug that happens many times is shown once, with a count. Each different bug gets its own
-number. [Fix a race](recipes/fix-a-race.md) helps you choose a fix. With `FOR UPDATE` added to
-the `SELECT`, this test passes.
+## If the test does not find the bug
 
-## Make races happen
+The calls must really run at the same time.
 
-A race shows up only when the calls overlap. `Concurrently(t, n, fn)` starts `n` goroutines,
-holds them until all are ready, and lets them go together. If a call returns an error or
-panics, the test fails with that error.
+- **Use enough connections.** Set `MaxConns` to at least the number of calls.
+- **Run it more often:** `isowatchtest.Concurrently(t, 20, fn, isowatchtest.Repeat(10))`.
+- **Add a short sleep** between the read and the save, only in the test.
 
-- **Give the pool enough connections.** Set `MaxConns` to at least `n`. Otherwise calls wait for
-  a connection and stop overlapping. `New` opens all connections at the start, for the same
-  reason.
-- **Repeat it,** if the race happens only sometimes:
+Always run the test once with the bug, and see it fail. A test that never failed proves little.
 
-    ```go
-    isowatchtest.Concurrently(t, 20, fn, isowatchtest.Repeat(10))
-    ```
+## Options
 
-- **Make the gap wider.** If a call is done before the next one starts, there is nothing to
-  see. A short sleep between the read and the write, in a test build, makes the race reliable.
+For `isowatchtest.New`:
 
-!!! tip "See it fail once"
+| Option | What it does |
+|---|---|
+| `Tables("accounts", ...)` | watch only these tables. Without it, all tables with a primary key are watched |
+| `IgnoreTables(...)` | problems on these tables are fine |
+| `IgnoreNames(...)` | problems in transactions with these names are fine |
+| `GroupByTrace()` | check whole requests. [See below](#whole-requests-groupbytrace) |
 
-    A test that never saw the race proves little. Run it against the buggy code first, and
-    fix the code when the test fails.
-
-## Say what you expect
+To check the result yourself:
 
 | Call | What it does |
 |---|---|
-| `m.ExpectAnomaly(kind)` | the test is meant to show this race, for example `isowatchtest.LostUpdate`. It passes only if IsoWatch saw it. Other kinds still fail the test |
-| `m.ExpectNoAnomalies()` | fails right away if there was any anomaly so far, even an expected one. Also fails if no transaction was checked at all, because then "no anomalies" proves nothing |
-| `m.Anomalies()` | every anomaly so far, for your own checks |
-| `m.LostWrites()` | how many writes were overwritten by a transaction that never saw them. In the bank example this is the money the database lost |
-| `m.Stats()` | how many statements IsoWatch followed, and how many it could not |
+| `m.ExpectNoAnomalies()` | fails now if there was a problem, or if nothing was checked |
+| `m.ExpectAnomaly(isowatchtest.LostUpdate)` | passes only if this problem happened |
+| `m.LostWrites()` | how many writes were lost |
+| `m.Anomalies()` | all problems so far |
 
-The kinds are `LostUpdate`, `WriteSkew`, `GSingle`, `G2Item` and `G2`.
-[The kinds](concepts/anomalies.md#the-kinds) explains them.
+### Code without a transaction { #whole-requests-groupbytrace }
 
-## Options for New
-
-| Option | Use it when |
-|---|---|
-| `Tables("accounts", "billing.ledger")` | you want to watch only some tables. Without it, `New` watches every plain table with a primary key on the pool's `search_path` |
-| `IgnoreTables(...)` | races on these tables are fine, for example a view counter |
-| `IgnoreNames(...)` | transactions with these names (`capture.WithName`) may race |
-| `GroupByTrace()` | you want to check whole requests. See below |
-| `CheckerOptions(...)` | you need a [checker setting](reference/configuration.md#the-checker) that is not in this list |
-
-!!! warning "Create your tables before you call New"
-
-    `New` looks for the tables once. A table created later is not watched.
-
-### Whole requests: GroupByTrace
-
-By default each transaction is checked on its own. Some bugs need a whole request: it reads in
-one transaction and writes in a later one, or it uses no transaction at all.
-`GroupByTrace()` finds those.
+If your code reads and saves without a transaction, use `GroupByTrace()` and give each call its own trace id:
 
 ```go
-func TestDepositRequest(t *testing.T) {
-    pool := testPool(t)
-    m := isowatchtest.New(t, pool, isowatchtest.GroupByTrace())
-    db := m.Wrap(pool)
+m := isowatchtest.New(t, pool, isowatchtest.GroupByTrace())
+db := m.Wrap(pool)
 
-    isowatchtest.Concurrently(t, 20, func(i int) error {
-        ctx := isowatchtest.NewTrace(t.Context()) // one trace id per call
+isowatchtest.Concurrently(t, 20, func(i int) error {
+    ctx := isowatchtest.NewTrace(t.Context()) // one for each call
 
-        var balance int
-        err := db.QueryRow(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&balance)
-        if err != nil {
-            return err
-        }
-        _, err = db.Exec(ctx, "UPDATE accounts SET balance = $1 WHERE id = 1", balance+1)
+    var balance int
+    err := db.QueryRow(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&balance)
+    if err != nil {
         return err
-    })
-}
+    }
+    _, err = db.Exec(ctx, "UPDATE accounts SET balance = $1 WHERE id = 1", balance+1)
+    return err
+})
 ```
 
-It is off by default, for two reasons:
-
-- **Every call needs its own trace id.** Wrap the context with `isowatchtest.NewTrace(ctx)`
-  inside each call. Calls that share one trace count as one request, and the races between them
-  are hidden.
-- **It can report a race that lost nothing.** That is a request that reads a row and later
-  changes it with `SET n = n + 1` in another transaction.
-
-## Run it in CI
-
-Add PostgreSQL 18 as a service. For GitHub Actions:
-
-```yaml title=".github/workflows/test.yml"
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.26"
-      - run: go test -race -count=1 ./...
-        env:
-          ISOWATCH_TEST_DSN: postgres://postgres:postgres@localhost:5432/postgres
-```
-
-`-count=1` turns off Go's test cache, so the race is tried again on every run.
-[Fail a pull request that adds a race](recipes/ci.md) shows the whole setup.
-
-## A full example
-
-[examples/bank/bank_test.go](../examples/bank/bank_test.go) tests the real deposit handlers of
-the demo bank:
-
-- `TestDepositLosesMoney` runs the buggy handler and expects the lost update. It also checks
-  that IsoWatch counted exactly the money the database lost.
-- `TestSafeDepositIsClean` runs the handler with `FOR UPDATE` and expects no anomalies.
-
-## Where to go next
-
-<div class="iw-next" markdown>
-[Fail a pull request that adds a race <span>The CI setup, start to end</span>](recipes/ci.md)
-[Fix the race you found <span>The five fixes, and when to use which</span>](recipes/fix-a-race.md)
-[Watch the real app <span>The same check on live traffic</span>](adopting.md)
-[The kinds of anomaly <span>What GSingle and G2Item mean</span>](concepts/anomalies.md#the-kinds)
-</div>
+If two calls share a trace id, IsoWatch sees them as one request and reports nothing.

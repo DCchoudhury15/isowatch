@@ -1,47 +1,27 @@
-# Fix a race
+# Fix the bug
 
-!!! abstract "In short"
+You got an alert. Now you change the code. There are five fixes, and most need only one or two changed lines.
 
-    You got an alert, and now you want to change the code. There are five fixes. Pick one with
-    the diagram, change one or two statements, and prove it with a test. Every fix on this page
-    was run on PostgreSQL 18 with 16 workers, and the results are shown.
+## Which fix do I need?
 
-## Pick the fix
+Look at the SQL in the alert. Take the first line that fits your code:
 
-Look at the statements in the alert. Then answer these questions about the code. Stop at the first yes:
+| What your code does | Fix |
+|---|---|
+| It adds a row that may exist only once: a booking, a user name, a coupon | [3. Unique index](#3-add-a-unique-index) |
+| It saves a count or a sum of other rows | [4. Lock the parent row](#4-lock-the-parent-row-first) |
+| It changes a number, and SQL can do the math | [1. One update](#1-use-one-update) |
+| It needs the value in your code first | [2. Lock the row](#2-lock-the-row-when-you-read-it) |
+| None of these. The rule covers many rows or tables | [5. SERIALIZABLE](#5-use-serializable-and-retry) |
 
-```mermaid
-flowchart TB
-    Q1["Does it add a row that may exist only once?<br/><b>Yes: 3. Unique index</b>"]:::pg
-    Q2["Does it save a count or sum of other rows?<br/><b>Yes: 4. Lock the parent row</b>"]:::pg
-    Q3["Can SQL work out the new value?<br/><b>Yes: 1. One update</b>"]:::pg
-    Q4["Can you lock the rows you read?<br/><b>Yes: 2. FOR UPDATE</b>"]:::pg
-    F5["<b>5. SERIALIZABLE and a retry</b>"]:::ok
-    Q1 -->|no| Q2
-    Q2 -->|no| Q3
-    Q3 -->|no| Q4
-    Q4 -->|no| F5
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
-    classDef ok fill:#14251a,stroke:#a5d6b2,stroke-width:1.5px,color:#f5f1f8
-```
+The examples use Go with [pgx](https://github.com/jackc/pgx). `tx` is a normal transaction. The SQL is the same in every
+language.
 
-| Fix | Typical case | Lost or wrong before | After |
-|---|---|---|---|
-| [1. One update](#1-write-it-as-one-update) | a balance, a counter, stock | 1,499 or 1,500 of 1,600 deposits | 0 |
-| [2. FOR UPDATE](#2-lock-the-row-when-you-read-it) | a value your code must work out | 1,499 or 1,500 of 1,600 items | 0 |
-| [3. Unique index](#3-let-an-index-refuse-the-second-row) | a booking, a user name, a coupon | 100 of 100 rooms booked twice or more | 0 |
-| [4. Lock the parent row](#4-lock-the-parent-row-before-you-count) | a saved count or sum | 100 of 100 counts wrong | 0 |
-| [5. SERIALIZABLE](#5-use-serializable-and-retry) | a rule over many rows | 99 or 100 of 100 shifts empty | 0 |
+We tested each fix on PostgreSQL 18, with 16 requests at the same moment, 100 times.
 
-Each case ran 100 rounds. In each round 16 workers did the same thing at the same moment. The
-"before" numbers are high because of that. In your app the race is rare, but it is the same race.
+## 1. Use one update
 
-The code uses [pgx](https://github.com/jackc/pgx). `tx` is a normal transaction. The SQL is the
-same in every language.
-
-## 1. Write it as one update
-
-Use this when SQL can work out the new value: add, subtract, set to a fixed value.
+Let SQL do the math. This is the best fix when it fits: it is short, fast and needs no retry.
 
 === "Before"
 
@@ -62,11 +42,9 @@ Use this when SQL can work out the new value: add, subtract, set to a fixed valu
     return err
     ```
 
-**What PostgreSQL does.** If another transaction is changing the row, the `UPDATE` waits. Then it
-reads the row again, and adds to the **new** balance.
+**Why it works:** the second `UPDATE` waits for the first one. Then it adds to the **new** balance.
 
-**With a condition.** To pay out only what is there, put the check into the `UPDATE` too. Then look
-at how many rows it changed:
+**If you must check the balance first,** put the check into the `UPDATE`. Then look at how many rows changed:
 
 ```go
 tag, err := tx.Exec(ctx,
@@ -79,17 +57,11 @@ if tag.RowsAffected() == 0 {
 }
 ```
 
-| 1,600 calls | Before | After |
-|---|---|---|
-| Deposit 1 each | <mark>balance 100 or 101</mark> | balance 1,600 |
-| Take 1 each from an account with 100 | <mark>paid out 1,600</mark> | paid out 100, refused 1,500 |
-
-This is the best fix when it fits. It is the shortest, it needs no retry, and it was as fast as the
-code with the bug.
+**Result:** of 1,600 deposits, 1,499 or 1,500 were lost before. After the fix, none.
 
 ## 2. Lock the row when you read it
 
-Use this when your code needs the value first: a list, a JSON document, a price rule.
+Add `FOR UPDATE` to the `SELECT`. Use this when your code needs the value first.
 
 === "Before"
 
@@ -117,31 +89,22 @@ Use this when your code needs the value first: a list, a JSON document, a price 
     return err
     ```
 
-**What PostgreSQL does.** The second `SELECT ... FOR UPDATE` waits until the first transaction has
-ended. Then it returns the **newest** version of the row.
+**Why it works:** the second request waits at its `SELECT` until the first one is done. Then it reads the newest value.
 
-| 1,600 calls | Items kept |
-|---|---|
-| Before | <mark>100 or 101</mark> |
-| After | 1,600 |
-| Only half of the calls lock | <mark>147 to 173</mark> |
+**Watch out for these:**
 
-!!! warning "Every place that reads and then writes must lock"
+- **Every place that reads and then saves must lock.** If one place forgets it, data is still lost.
+- The read and the save must be in the same transaction.
+- If you lock several rows, always lock them in the same order, for example with `ORDER BY id FOR UPDATE`. Otherwise two
+  requests can block each other (a deadlock).
+- It does not work with `count(*)`. Use [fix 4](#4-lock-the-parent-row-first).
 
-    A plain `SELECT` does not wait for the lock. The last line of the table shows it: one place
-    without `FOR UPDATE` is enough to lose data.
+**Result:** of 1,600 items, only 100 or 101 were kept before. After the fix, all 1,600. Requests for the same row now wait for
+each other: 1.4 seconds in total instead of 0.65.
 
-- **The read and the write must be in one transaction.** The lock ends with the transaction.
-- **It costs waiting.** Calls on the same row now take turns. The 1,600 calls took about 1.4 seconds.
-  Without the lock it was about 0.65 seconds. Calls on different rows do not wait for each other.
-- **Two or more rows?** Lock them in the same order everywhere, for example
-  `ORDER BY id FOR UPDATE`. A different order can end in a deadlock.
-- **It cannot be used with a count.** See [fix 4](#4-lock-the-parent-row-before-you-count).
+## 3. Add a unique index
 
-## 3. Let an index refuse the second row
-
-Use this when the code checks that something does not exist, and then inserts it. `FOR UPDATE` does
-not help here: there is no row to lock yet.
+Use this when your code checks that something does not exist, and then adds it.
 
 === "Before"
 
@@ -179,21 +142,16 @@ not help here: there is no row to lock yet.
     return nil
     ```
 
-**What PostgreSQL does.** The second `INSERT` finds the same key in the index and waits for the
-first transaction. If the first one commits, the second inserts nothing. If it rolls back, the
-second gets the room.
+**Why it works:** PostgreSQL itself refuses the second row.
 
-| 16 people want each of 100 rooms | Before | After |
-|---|---|---|
-| Rooms booked more than once | <mark>100</mark> | 0 |
-| "Yes" answers | 1,595 to 1,600 | 100 |
+**Before you add the index,** remove rows that are already double, or the command fails. On a large live table, use
+`CREATE UNIQUE INDEX CONCURRENTLY`.
 
-`CREATE UNIQUE INDEX` fails if the table already has double rows. Clean them up first. On a big live
-table, use `CREATE UNIQUE INDEX CONCURRENTLY`.
+**Result:** 16 people wanted each of 100 rooms. Before, all 100 rooms were booked more than once. After the fix, none.
 
-??? note "Times that overlap"
+??? note "Bookings with a start and an end time"
 
-    A unique index cannot say "these two time ranges overlap". An exclusion constraint can:
+    A unique index cannot check if two time ranges overlap. An exclusion constraint can:
 
     ```sql
     CREATE EXTENSION IF NOT EXISTS btree_gist;
@@ -208,13 +166,11 @@ table, use `CREATE UNIQUE INDEX CONCURRENTLY`.
     ON CONFLICT DO NOTHING;
     ```
 
-    As before, 0 changed rows means that the time is taken. In our run 1,600 calls asked for
-    overlapping slots of 90 minutes. 100 were booked, and no two of them overlapped.
+    If no row was added, the time is taken.
 
-## 4. Lock the parent row before you count
+## 4. Lock the parent row first
 
-Use this when you save a count or a sum of other rows. Here `issues.num_comments` holds the
-number of comments.
+Use this when you save a count or a sum of other rows. Here, each issue stores its number of comments.
 
 === "Before"
 
@@ -247,32 +203,21 @@ number of comments.
     return err
     ```
 
-**What PostgreSQL does.** At the default level, READ COMMITTED, each statement sees what was
-committed before **that statement** started. The lock makes the second transaction wait. Its count
-starts after the first one has committed, so it sees the first one's comment.
+**Why it works:** the second request waits at the lock. When it counts, the comment of the first request is already there.
 
-| 16 comments on each of 100 issues | Before | After |
-|---|---|---|
-| Issues with a wrong number | <mark>100</mark> | 0 |
+!!! warning "Lock before you insert"
 
-The 1,600 calls took about 1.1 seconds. Without the lock it was about 0.85 seconds.
+    If you insert first and lock after, the two requests can block each other. In our test, 15 of 16 requests then failed with a
+    deadlock (error 40P01).
 
-!!! danger "Lock first, then insert"
+**Result:** before, all 100 counts were wrong. After the fix, none.
 
-    If `comments.issue_id` is a foreign key, the `INSERT` already puts a small lock on the
-    parent row. Two transactions that both insert, and then both ask for `FOR UPDATE`, wait for
-    each other. In our run 15 of 16 calls failed with a deadlock (error 40P01), and one round took
-    14 to 15 seconds.
-
-If you only need the number, fix 1 is shorter: `SET num_comments = num_comments + 1`.
-[Counts and double bookings](../concepts/phantoms.md#a-count-that-missed-a-row) explains why the count is
-wrong without the lock.
+If you only add one, this is shorter: `SET num_comments = num_comments + 1`.
 
 ## 5. Use SERIALIZABLE and retry
 
-Use this when the rule covers many rows or tables, or when you cannot find every place that
-writes. The code stays as it is. The transaction starts at a stricter level, and it must be ready to
-run again:
+Use this when the rule covers many rows or tables. Your SQL stays the same. You start the transaction at PostgreSQL's strictest
+level. PostgreSQL then refuses a transaction that would break something, and your code runs it again.
 
 ```go
 func leave(ctx context.Context, pool *pgxpool.Pool, shift int, name string) error {
@@ -296,11 +241,7 @@ func leave(ctx context.Context, pool *pgxpool.Pool, shift int, name string) erro
 }
 ```
 
-**What PostgreSQL does.** It lets the transactions run at the same time and watches what they read.
-If the result could not come from running them one after another, it rejects one with error 40001. A
-rejected transaction has changed nothing. You run it again from the start.
-
-The retry loop, complete:
+The retry function:
 
 ```go title="retry.go"
 // retry calls run again when PostgreSQL asks for it. run must do one whole
@@ -327,39 +268,30 @@ func retry(ctx context.Context, run func() error) error {
 }
 ```
 
-It uses `math/rand/v2` and `github.com/jackc/pgx/v5/pgconn`. These parts matter:
+It uses `math/rand/v2` and `github.com/jackc/pgx/v5/pgconn`.
 
-- **The whole transaction runs again**, with new reads. A retry of only the last statement fails.
-- **`COMMIT` can return 40001 too.** So the loop is around the commit, not inside the transaction.
-- **40P01 is a deadlock.** It is safe to retry for the same reason.
-- **The wait is random.** Otherwise the same transactions meet again.
-- **No email, no payment, no call to another service inside.** The function can run many times.
+**Watch out for these:**
 
-| 16 doctors leave each of 100 shifts at once. One must stay | Shifts left empty |
-|---|---|
-| READ COMMITTED | <mark>99 or 100</mark> |
-| REPEATABLE READ | <mark>100</mark> |
-| SERIALIZABLE with the retry | 0 |
+- **Every transaction in the rule must use SERIALIZABLE.** If only one of two uses it, nothing is protected.
+- **Repeat the whole transaction,** with new reads, not only the last statement.
+- **Do not send emails, take payments or call other services inside.** The function can run many times.
 
-It is the most expensive fix when many calls meet. The 1,600 calls needed about 5,900 tries and 4
-seconds. Without it they took 0.2 seconds. None gave up.
+**Result:** before, 99 or 100 of 100 shifts had no doctor. After the fix, none. It is also the slowest fix when many requests meet: 4
+seconds in total instead of 0.2.
 
-!!! warning "Every transaction in the rule must use SERIALIZABLE"
+IsoWatch can do this for you while the app runs. See [Protect it until you fix it](../concepts/protection.md).
 
-    We let two doctors leave at once, one at SERIALIZABLE and one at READ COMMITTED. All 100 shifts
-    ended empty, the same as without any fix. With both at SERIALIZABLE, none did.
+## Check that it is fixed
 
-IsoWatch can do this fix for you while the app runs, only for the transactions that raced, with the
-retry built in. See [Watch first, then protect](watch-then-protect.md).
+Write a [test](../testing.md) that runs your code many times at once.
 
-## Prove the fix
+1. Run the test with the old code. It must fail.
+2. Fix the code.
+3. Run the test 20 times: `go test -count=20 -run TestAddToCart .`
 
-A race that you do not see is not proof that it is gone. A test with
-[isowatchtest](../testing.md) runs the code many times at once and fails if two calls raced.
+After you deploy, the number of [lost writes](../alerts.md) should stop growing.
 
-<div class="iw-steps" markdown>
-
-1.  **Write the test before you fix the code.** This is the whole test for the cart from fix 2:
+??? note "A full test for the cart from fix 2"
 
     ```go title="cart_test.go"
     package shop
@@ -406,40 +338,6 @@ A race that you do not see is not proof that it is gone. A test with
     }
     ```
 
-    `addToCart` must accept the transaction of IsoWatch. Give it an interface with the methods it
-    needs, here `QueryRow` and `Exec`. Then a `pgx.Tx` still works in the app.
+    The test deletes the table `carts`. Use it only on a test database.
 
-2.  **See it fail.** This is the output with the old code, shortened:
-
-    ```text
-    --- FAIL: TestAddToCartKeepsEveryItem (0.04s)
-        cart_test.go:41: IsoWatch saw 15 isolation anomalies (15 lost-update), and the test expects none.
-            1) lost-update, 15 times, between transactions named "add-to-cart"
-            ...
-            IsoWatch counted 15 lost write(s): changes that were overwritten by a transaction that never saw them.
-            IsoWatch checked 16 committed transaction(s) and tracked 32 statement(s).
-    ```
-
-3.  **Fix the code and run it again.**
-
-    ```bash
-    go test -count=20 -run TestAddToCart .
-    ```
-
-    With `FOR UPDATE` it passes, 20 times out of 20.
-
-4.  **Watch the live app.** After the deploy, the count of this issue stops growing. See
-    [Metrics and alerts](../alerts.md).
-
-</div>
-
-The test drops the table, so run it only on a test database.
-
-## Where to go next
-
-<div class="iw-next" markdown>
-[Fail a pull request that adds a race <span>Run this test on every change</span>](ci.md)
-[Watch first, then protect <span>Stop the losses while you fix the code</span>](watch-then-protect.md)
-[GORM and sqlx <span>The same fixes, written for them</span>](gorm-sqlx.md)
-[Write skew <span>Why REPEATABLE READ is not enough</span>](../concepts/write-skew.md)
-</div>
+    `addToCart` must accept a `*capture.Tx`. Give it an interface with `QueryRow` and `Exec`. Then it works with a `pgx.Tx` too.

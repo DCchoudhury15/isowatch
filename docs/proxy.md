@@ -1,49 +1,25 @@
-# The IsoWatch proxy, for any language
+# Any other language
 
-!!! abstract "In short"
-
-    The proxy is a small server that speaks the PostgreSQL protocol. Your app connects to it
-    instead of to PostgreSQL. The only change is the connection string. It finds the same
-    races as the Go library, in apps written in any language.
-
-## How it fits in
+If your app is not in Go, use the proxy. It is a small program between your app and PostgreSQL. You
+change the host and the port in your app. Nothing else changes.
 
 ```mermaid
-flowchart TB
-    X["Your app<br/>any language"]:::pg
-    R["isowatch-proxy<br/>port 6432"]:::iw
-    D[("PostgreSQL 18")]:::pg
-    L["Alerts in the<br/>proxy's own log"]:::pg
-    C["IsoWatch<br/>collector"]:::iw
-    X -->|same SQL| R -->|SQL with<br/>hidden columns| D
-    R -.->|"-sink log<br/>the default"| L
-    R -.->|"-sink otlp"| C
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
+flowchart LR
+    A["Your app"] --> P["isowatch-proxy<br/>port 6432"] --> D[("PostgreSQL 18<br/>port 5432")]
 ```
 
-1. The proxy adds columns with [row versions](concepts/row-versions.md) to statements on
-   watched tables.
-2. It takes those columns out of the answer. Your app gets exactly the same bytes it would
-   get from PostgreSQL. The tests check that, message by message.
-3. It checks each committed transaction itself, or sends it to a [collector](collector.md).
+The proxy adds a few columns to your SQL and removes them from the answer. Your app gets exactly the
+same answer as before.
 
-| You run | Use |
-|---|---|
-| one proxy, and nothing else sends to IsoWatch | `-sink log`, the default. The proxy checks everything that goes through it |
-| several proxies, or also the Go library somewhere | `-sink otlp` and one collector, so one checker sees everything |
+For Go apps, use the [library](adopting.md). It can also [protect](concepts/protection.md) your code, and the
+proxy cannot.
 
-If your app is in Go, use the [library](adopting.md) instead. It can also protect
-transactions, and it adds no network hop.
+## 1. Start the proxy
 
-## Run it
-
-Start it next to your database.
-
-=== "Docker image"
+=== "Docker"
 
     ```bash
-    export PGPASSWORD=...          # the password of the -dsn user
+    export PGPASSWORD=...
     docker run --rm -p 6432:6432 -p 9187:9187 -e PGPASSWORD \
       ghcr.io/dcchoudhury15/isowatch-proxy:latest \
       -upstream db.internal:5432 \
@@ -52,12 +28,12 @@ Start it next to your database.
       -http :9187
     ```
 
-=== "Binary"
+=== "Without Docker"
 
     ```bash
     go install github.com/DCchoudhury15/isowatch/cmd/isowatch-proxy@latest
 
-    export PGPASSWORD=...          # the password of the -dsn user
+    export PGPASSWORD=...
     isowatch-proxy \
       -upstream db.internal:5432 \
       -dsn 'postgres://isowatch@db.internal:5432/app' \
@@ -65,131 +41,68 @@ Start it next to your database.
       -http :9187
     ```
 
-    Building it needs Go 1.26 and a C compiler. From a clone of the repository, `make proxy`
-    writes `build/isowatch-proxy`.
+    To build it you need Go 1.26 and a C compiler.
 
-=== "With a collector"
+When it is ready, it logs `isowatch-proxy started`.
 
-    ```bash
-    export PGPASSWORD=...          # the password of the -dsn user
-    isowatch-proxy \
-      -upstream db.internal:5432 \
-      -dsn 'postgres://isowatch@db.internal:5432/app' \
-      -tables accounts,orders \
-      -sink otlp -otlp-endpoint otel-collector:4318 -otlp-insecure
-    ```
-
-    `-otlp-insecure` means plain HTTP to the collector.
-
-When it is ready, it logs `isowatch-proxy started`, with the tables it watches.
-
-The flags most people need:
-
-| Flag | What it does |
+| Flag | What it is |
 |---|---|
-| `-upstream` | your PostgreSQL server, `host:port`. **Required** |
-| `-dsn` | a connection string the proxy uses once, at start. **Required.** See below |
-| `-tables` | the tables to watch: `accounts,billing.ledger` |
-| `-watch-all` | watch every table with a primary key instead. Leave some out with `-exclude` |
-| `-listen` | where apps connect. Default `:6432` |
-| `-sink` | `log` (default) checks in the proxy, `otlp` sends to a collector |
-| `-group-by` | for `-sink log`: `transaction` (default), or `trace` to check whole requests |
-| `-http` | an address for `/stats` and `/coverage`. Off when empty. If the address is taken, the proxy does not start |
+| `-upstream` | the address of PostgreSQL. **Required** |
+| `-dsn` | a connection that the proxy uses once, at the start, to look up your tables. **Required** |
+| `-tables` | the tables to watch |
+| `-watch-all` | watch all tables with a primary key. Use `-exclude` to leave some out |
+| `-listen` | the port for your apps. Default: `:6432` |
+| `-http` | an address that shows numbers about the proxy. Off by default |
 
-Every flag also has an environment variable, such as `ISOWATCH_UPSTREAM` for `-upstream`.
-[Command line](reference/cli.md#the-proxy) lists them all.
+[Commands](reference/cli.md#the-proxy) lists all flags.
 
-**About `-dsn`.** The proxy connects with it once, to read the watched tables, the default
-isolation level and the `search_path`.
+About `-dsn`:
 
-- Give the password as `PGPASSWORD`, so it stays out of the command line.
-- The user needs no rights on your tables. The proxy only reads their definitions.
-- Tables made later are not watched until the proxy restarts. So run your migrations first.
-- If your tables are in a schema named like the app's database user, use that user here too.
+- Give the password in `PGPASSWORD`, not in the command.
+- This user needs no rights on your tables.
+- Create your tables before you start the proxy. Tables that you add later are not watched until you restart it.
 
-**To stop it,** send SIGTERM. It takes no new connections and waits up to 10 seconds for open
-ones to end.
+## 2. Connect your app
 
-## Connect your app
+Change only the host and the port:
 
-Change the host and the port. The user, the password and the database stay the same.
-
-=== "Connection string"
-
-    ```text
-    before:  postgres://app@db.internal:5432/app
-    after:   postgres://app@proxy-host:6432/app
-    ```
-
-    In many apps this is the variable `DATABASE_URL`.
-
-=== "psql"
-
-    ```bash
-    psql -h proxy-host -p 6432 -U app app
-    ```
-
-=== "Python"
-
-    ```python
-    import psycopg
-
-    conn = psycopg.connect("postgresql://app@proxy-host:6432/app")
-    ```
-
-=== "Node"
-
-    ```js
-    const { Pool } = require('pg')
-
-    const pool = new Pool({ connectionString: 'postgres://app@proxy-host:6432/app' })
-    ```
-
-Passwords and SCRAM logins pass through unchanged. The proxy never sees your app's password,
-and does not need it.
-
-For Rails and Django, there is a [step by step page](recipes/rails-django.md).
-
-## Names and traces
-
-Without this step everything works, but an alert cannot say which request it came from. The
-proxy reads names and trace ids from comments in your SQL, in the
-[sqlcommenter](https://google.github.io/sqlcommenter/) format:
-
-```sql
-SELECT balance FROM accounts WHERE id = $1
-/*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',route='%2Fdeposit'*/
+```text
+before:  postgres://app@db.internal:5432/app
+after:   postgres://app@proxy-host:6432/app
 ```
 
-- **`traceparent`** puts the transaction in the trace of your request. Alerts then link to
-  the request, and `-group-by trace` works.
-- **The name** comes from the first of these that is there: `isowatch_name`, `route`,
-  `controller` and `action` together (as `controller#action`), `controller`, `action`.
+User, password and database stay the same. The proxy never sees your app's password.
 
-Names are what you see in alerts, and what `ignore_names` in the collector matches. Use one
-name per kind of transaction, not one per request.
+## 3. Add names to your SQL { #names-and-traces }
 
-Most stacks can add the comments for you:
+Without a name, an alert shows the SQL but not which part of your app ran it. The proxy reads the name from
+a comment in the SQL:
 
-| Stack | How |
+```sql
+SELECT balance FROM accounts WHERE id = $1 /*route='%2Fdeposit'*/
+```
+
+Most frameworks can add these comments for you:
+
+| Framework | How |
 |---|---|
-| **Rails 7 and newer** | `config.active_record.query_log_tags_enabled = true`, with tags like `:controller, :action`. For trace ids, add a tag for the current `traceparent` |
-| **Django** | the [sqlcommenter middleware](https://google.github.io/sqlcommenter/python/django/), or the OpenTelemetry instrumentation for Django or psycopg with its SQL commenter option on |
-| **Spring, Hibernate** | [sqlcommenter for Java](https://google.github.io/sqlcommenter/java/) |
-| **Node** | [`@opentelemetry/instrumentation-pg`](https://www.npmjs.com/package/@opentelemetry/instrumentation-pg) with `addSqlCommenterCommentToQueries: true`, or the sqlcommenter packages for Knex and Sequelize |
+| Rails 7 and newer | `config.active_record.query_log_tags_enabled = true`. [Example](recipes/rails-django.md) |
+| Django | a small middleware, or OpenTelemetry. [Example](recipes/rails-django.md) |
+| Spring, Hibernate | [sqlcommenter for Java](https://google.github.io/sqlcommenter/java/) |
+| Node | [`@opentelemetry/instrumentation-pg`](https://www.npmjs.com/package/@opentelemetry/instrumentation-pg) with `addSqlCommenterCommentToQueries: true` |
 
-??? note "What happens to the comments"
+The proxy uses the first of these it finds: `isowatch_name`, `route`, `controller` with `action`,
+`controller`, `action`.
 
-    The proxy takes them out before it reads a statement, and puts them back after it changed
-    it. So they still reach your database logs. They are never stored in the records IsoWatch
-    keeps.
+It also reads `traceparent`. This is the id of the request in your tracing tool. With it, an alert links to the
+request.
 
-    Both the sqlcommenter form `key='value'` and the `key:value` form of Rails' query log tags
-    are read.
+??? note "If your code reads and saves without a transaction"
 
-## Check that it works
+    Then the proxy must check whole requests. Start it with `-group-by trace`, and make sure that your SQL
+    carries `traceparent`. Without this, the proxy checks each statement alone and finds nothing.
 
-Open `/stats` on the `-http` address (shortened here):
+## 4. Check that it works
 
 ```bash
 curl -s localhost:9187/stats
@@ -201,242 +114,95 @@ curl -s localhost:9187/stats
  "proxy":{"Connections":20,"Active":0,"Desyncs":0}}
 ```
 
-This is real output. 20 `psql` sessions each did 10 deposits at the same time: read the
-balance, then write it back. The database lost 183 of the 200 deposits, and IsoWatch counted
-183.
-
-| Field | What to look for |
+| Number | What it should do |
 |---|---|
-| `Tracked` | grows when your app uses a watched table. If it stays 0, the app does not go through the proxy, or `-tables` names other tables |
-| `lost_writes` | writes that were overwritten by a transaction that never saw them. Only there with `-sink log` |
-| `Desyncs` | must stay 0. [What it means](#is-it-safe-to-put-in-front-of-my-database) |
+| `Tracked` | go up when your app uses a watched table. If it stays 0, your app does not use the proxy, or `-tables` is wrong |
+| `lost_writes` | this is how many writes were lost |
+| `Desyncs` | stay at 0 |
 
-`/coverage?format=text` shows how many statements on watched tables the proxy could follow,
-and lists the others with the reason. It is the same
-[report as in the library](adopting.md#4-check-what-isowatch-can-see).
+This example is real. 200 deposits ran at once, the database lost 183, and the proxy counted 183.
 
-## TLS
+Alerts are in the log of the proxy. `/coverage?format=text` shows which SQL it
+[could not follow](adopting.md#4-check-what-isowatch-can-see).
 
-The connection has two parts, and each has its own settings.
+## Several proxies
 
-```mermaid
-flowchart TB
-    X["App"]:::pg
-    R["isowatch-proxy"]:::iw
-    D[("PostgreSQL")]:::pg
-    X -->|"-tls-cert<br/>-tls-key<br/>-tls-require"| R
-    R -->|"-upstream-sslmode<br/>-upstream-sslrootcert"| D
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
+If you run more than one proxy, send their records to one [collector](collector.md):
+
+```bash
+isowatch-proxy ... -sink otlp -otlp-endpoint otel-collector:4318 -otlp-insecure
 ```
 
-=== "App to proxy"
+`-otlp-insecure` means HTTP without encryption.
 
-    ```bash
-    isowatch-proxy ... -tls-cert server.crt -tls-key server.key -tls-require
-    ```
+## Encryption (TLS) { #tls }
 
-    Apps then connect with TLS as they would to PostgreSQL: `sslmode=require`, `verify-ca` or
-    `verify-full`, and also PostgreSQL 17's `sslnegotiation=direct`. For `verify-full`, the
-    certificate must name the host the app connects to.
+There are two connections, and you set each one on its own.
 
-    - `-tls-require` refuses an app that connects without TLS, with the error 28000. That is
-      what a PostgreSQL that only allows `hostssl` does.
-    - A renewed certificate is used for new connections without a restart. The proxy reads the
-      files again when they change.
-    - Without `-tls-cert`, an app with `sslmode=prefer` (the default of libpq and pgx) goes on
-      without TLS. An app with `sslmode=require` fails.
+**From your app to the proxy:**
 
-=== "Proxy to PostgreSQL"
+```bash
+isowatch-proxy ... -tls-cert server.crt -tls-key server.key -tls-require
+```
 
-    ```bash
-    isowatch-proxy ... -upstream-sslmode verify-full -upstream-sslrootcert ca.crt
-    ```
+`-tls-require` refuses apps that connect without encryption. If you renew the certificate files, you do not need to
+restart.
 
-    `-upstream-sslmode` works like libpq's `sslmode`:
+**From the proxy to PostgreSQL:**
 
-    | Value | What it does |
-    |---|---|
-    | `disable` | no TLS. The default |
-    | `prefer` | TLS if the server offers it, otherwise none |
-    | `require` | encrypts, but checks nothing. With `-upstream-sslrootcert` it checks the CA |
-    | `verify-ca` | also checks that a CA you trust signed the certificate |
-    | `verify-full` | also checks that the certificate names the host in `-upstream` |
+```bash
+isowatch-proxy ... -upstream-sslmode verify-full -upstream-sslrootcert ca.crt
+```
 
-    Without `-upstream-sslrootcert`, the CAs of the system are used. Cancel requests go the
-    same way.
+`-upstream-sslmode` takes the same values as `sslmode` in PostgreSQL. The default is `disable`. The `-dsn` connection
+is separate, so set `sslmode` there too.
 
-!!! warning "Set sslmode in -dsn too"
+??? note "Logins fail with \"SCRAM channel binding check failed\""
 
-    The connection of `-dsn` is a separate one. It does not use `-upstream-sslmode`.
+    This happens when both connections use TLS. Your app checks the certificate of the proxy, and PostgreSQL checks
+    its own. They are different, so the login fails. There are two ways to fix it:
 
-### Logins that fail with TLS on both sides
+    - Give the proxy the same certificate and key that PostgreSQL uses.
+    - Or add `channel_binding=disable` to the connection string of your app. The password is still protected, and the
+      connection is still encrypted.
 
-With TLS on both sides, SCRAM logins fail by default, with
-`SCRAM channel binding check failed`. There are two ways out:
+## With PgBouncer { #with-pgbouncer }
 
-- **Give the proxy PostgreSQL's own certificate and key.** Set `-tls-cert` and `-tls-key` to
-  the files of `ssl_cert_file` and `ssl_key_file`. For `verify-full` the certificate must then
-  also name the host of the proxy. This works even with `channel_binding=require`.
-- **Or connect with `channel_binding=disable`.** The login is still SCRAM, and the connection
-  is still encrypted.
+The proxy works before or after PgBouncer:
 
-With TLS on one side only, or with other password methods than SCRAM, there is nothing to do.
-
-??? note "Why this happens"
-
-    With TLS, libpq and pgx tie a SCRAM login to the certificate they see
-    (`channel_binding=prefer`). They see the proxy's certificate. PostgreSQL checks its own.
-    The two do not match.
-
-    The check exists to catch a server in the middle, and a proxy that ends TLS is one. The
-    proxy cannot change the login to make it pass, because the binding is signed with the
-    password.
-
-    The proxy helps you see it. It logs a warning at its first TLS connection to PostgreSQL when
-    its certificate is not PostgreSQL's. And it adds a hint with the two ways out to the error
-    the app gets.
-
-??? note "How this was tested"
-
-    PostgreSQL 18.6 that accepts only TLS logins, the proxy in `verify-full` to it and with
-    `-tls-require`, and 20 `psql` clients racing on one row. The database lost 182 updates, the
-    proxy counted 182, and there were no errors.
-
-## With PgBouncer
-
-The proxy opens one PostgreSQL connection for each app connection. If you use PgBouncer to
-keep that number small, keep it. The proxy works on both sides of it, in session and in
-transaction pooling.
-
-| Order | What you change |
+| Order | What to change |
 |---|---|
-| app, **PgBouncer, proxy**, PostgreSQL | PgBouncer's `host` and `port` point at the proxy. The app does not change at all |
-| app, **proxy, PgBouncer**, PostgreSQL | the app points at the proxy, and `-upstream` at PgBouncer |
+| app, PgBouncer, **proxy**, PostgreSQL | `host` and `port` in PgBouncer point to the proxy |
+| app, **proxy**, PgBouncer, PostgreSQL | your app points to the proxy, and `-upstream` to PgBouncer |
 
-In both cases, point `-dsn` at PostgreSQL itself.
+In both cases, `-dsn` points to PostgreSQL itself.
 
-??? note "Two PgBouncer settings to know"
+??? note "PgBouncer settings to check"
 
-    - **`max_prepared_statements`.** In transaction pooling, a driver that uses prepared
-      statements needs it above 0 (PgBouncer 1.21 or newer). That is the same without IsoWatch,
-      and the proxy needs nothing more.
-    - **`ignore_startup_parameters`.** PgBouncer refuses a connection that sets something it
-      does not know at the start, like `options=-c default_transaction_isolation=serializable`.
-      If you tell it to ignore that, and it stands between the proxy and PostgreSQL, the proxy
-      still sees the setting but PostgreSQL does not. The isolation level in a report is then
-      wrong.
+    - With transaction pooling and prepared statements, `max_prepared_statements` must be above 0. PgBouncer needs this
+      with or without IsoWatch.
+    - If `ignore_startup_parameters` hides a setting from PostgreSQL, the isolation level in an alert can be wrong.
 
-The tests that count anomalies and compare results also run with PgBouncer in transaction
-pooling, on both sides.
+## Is it safe?
 
-## What it follows
+If the proxy is not sure about a statement, it sends it on unchanged and does not check it.
 
-| What | How |
-|---|---|
-| **Both protocols** | the simple one (psql, many drivers for plain statements) and the extended one (prepared statements, portals, row limits, binary results, pipelining) |
-| **Transactions** | statements inside `BEGIN` and `COMMIT`, statements on their own, and pipelines without `BEGIN` |
-| **Only real commits** | a transaction is reported when PostgreSQL confirmed the commit. A rollback, a failed `COMMIT` and `PREPARE TRANSACTION` are not reported. `ROLLBACK TO SAVEPOINT` forgets the writes after the savepoint |
-| **Isolation level** | from `BEGIN`, `SET TRANSACTION`, the session settings, the startup options, or else the database default |
-| **Cancel requests** | they are passed on to PostgreSQL |
-| **The end of a connection** | when an app closes, is killed or loses its network, PostgreSQL rolls back and releases locks, as without the proxy |
+If an answer from PostgreSQL looks wrong to the proxy, it closes that one connection. It does not send wrong data
+to your app. It counts this as `Desyncs`. The tests compare every byte of every answer with a direct connection.
 
-??? note "More detail for each of these"
+**What it costs.** On one laptop, one transaction took 450 microseconds without the proxy and about 650 with it. A
+proxy that does nothing also took about 650. So the time is for the extra network step, not for the checks.
 
-    - **Extended protocol.** Named and unnamed statements and portals, `Describe`, row limits,
-      and binary and text result formats. Prepared statements that are closed with `Close`,
-      `DEALLOCATE` or `DISCARD ALL` are forgotten.
-    - **Pipelines without `BEGIN`** are one transaction up to `Sync`, as in PostgreSQL. An error
-      in a statement without `BEGIN` means nothing is reported.
-    - **Isolation level.** The proxy reads `BEGIN ISOLATION LEVEL ...`, `SET TRANSACTION`,
-      `SET default_transaction_isolation`, `SET SESSION CHARACTERISTICS`, and the startup
-      parameters (`options=-c default_transaction_isolation=...`). Otherwise it uses the database
-      default it read with `-dsn`.
+**Connections.** Each app connection needs two open files. If the log says `cannot accept a connection`, raise the
+limit with `ulimit -n`.
 
-??? note "Connections with another search_path"
+**Stopping it.** Send SIGTERM. The proxy waits up to 10 seconds for open connections.
 
-    PostgreSQL 18 tells the client its `search_path` whenever it changes, and the proxy listens.
-    On a connection with another path than the one the proxy read the tables with, `accounts` may
-    mean another table, for example with one schema per tenant.
+## What it does not do
 
-    There, only statements that name the schema (`public.accounts`) are followed. `/coverage`
-    lists the others. When the path is back, they are followed again. Prepared statements made
-    earlier are prepared again for the new path, without the app noticing.
+- It does not [protect](concepts/protection.md) code. Use the alerts to [fix the bug](recipes/fix-a-race.md).
+- It does not check several statements in one string (`UPDATE ...; UPDATE ...`) or `COPY`. They still work.
+- It does not pool connections. Use PgBouncer for that.
+- It does not support replication connections. Connect those directly to PostgreSQL.
 
-    `public` and the default `"$user", public` count as the same path, unless the `-dsn` user
-    has a schema of its own.
-
-## What is not supported yet
-
-- **Protection.** The proxy does not switch transactions to SERIALIZABLE and does not retry
-  them. Only the Go library does that, also for names the collector picked. Behind the proxy,
-  use the alerts to [fix the code](recipes/fix-a-race.md).
-- **Several statements in one string**, like `UPDATE a ...; UPDATE b ...`. They are sent on as
-  they are, and the transaction they run in is not reported. Some drivers send batches this
-  way, for example pgx in simple protocol mode.
-- **`COPY`.** It works, but is not followed.
-- **Replication connections.** Connect those to PostgreSQL directly.
-- **Connection pooling.** Use a pooler next to the proxy, see [With PgBouncer](#with-pgbouncer).
-- **GSS encryption** (`gssencmode`). The proxy answers "no". A client with `gssencmode=prefer`
-  goes on with TLS or without encryption. GSSAPI logins inside TLS pass through.
-- **Settings the proxy cannot see**, like `set_config('default_transaction_isolation', ...)`
-  inside a query, or `ALTER ROLE ... SET`. The isolation level in a report may then be wrong,
-  and so may its "unexpected" mark. The race itself is still real.
-
-[Limitations](limitations.md) lists the statements IsoWatch cannot follow. They are the same
-for the proxy and the library.
-
-## Is it safe to put in front of my database?
-
-The rule is: **when the proxy is not sure, it sends the message on unchanged and does not
-follow it.**
-
-- It removes a column only when the column is its own (named `__isowatch_N`) and stands at the
-  end of the row.
-- If an answer from PostgreSQL ever does not match what the proxy expects, or a bug in the proxy
-  makes it fail, it closes that one connection. It does not send your app wrong data. It logs an
-  error and counts it as `Desyncs` in `/stats`.
-- The tests run the cases on this page in all five query modes of pgx, and compare every byte
-  of every answer with a direct connection. They fail if one connection was closed this way.
-
-??? note "What it does for a check followed by an insert"
-
-    For [a check, then an insert](limitations.md#check-then-insert), the proxy sends the `INSERT`
-    through a prepared statement of its own, `__isowatch_check`. It closes and prepares it again
-    before every such `INSERT`, so a `DISCARD ALL` or an error cannot leave it out of date. The
-    prepared statements of your app are never changed.
-
-### What it costs
-
-On one laptop, with PostgreSQL 18 in Docker, for a transaction that reads one row and updates
-it:
-
-| Path | Time |
-|---|---|
-| straight to PostgreSQL | 450 microseconds |
-| through the proxy | about 650 microseconds |
-| through a plain TCP forwarder in the same place | about 650 microseconds |
-
-So the cost is the extra network hop, not the work of IsoWatch. Over a real network the hop is
-a smaller share. Measure it in your own setup.
-
-The proxy keeps the changed form of each SQL text it saw. Statements that differ only in their
-values, like `SET balance = 17 WHERE id = 42` from a driver that writes values into the SQL,
-share one from the second time that shape is seen. [Speed](results.md#6-speed) has the numbers.
-
-### How many connections it can hold
-
-Each app connection needs two file descriptors, one to the app and one to PostgreSQL. When
-none are left, open connections go on and new ones wait until there is room. The log then says
-`cannot accept a connection`. Raise the limit with `ulimit -n`, or `LimitNOFILE` in systemd.
-
-A client that connects and sends nothing is dropped after one minute.
-
-## Where to go next
-
-<div class="iw-next" markdown>
-[Watch a Rails or Django app <span>Names, traces and settings, step by step</span>](recipes/rails-django.md)
-[Read your first alert <span>What each line says</span>](concepts/anomalies.md)
-[Send to a collector <span>For several proxies, metrics and Slack</span>](collector.md)
-[Every flag <span>With its environment variable</span>](reference/cli.md#the-proxy)
-</div>
+[What it cannot see](limitations.md) is the same for the proxy and the library.

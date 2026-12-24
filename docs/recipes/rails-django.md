@@ -1,26 +1,9 @@
-# Watch a Rails or Django app
+# Rails and Django
 
-!!! abstract "In short"
+You start the [proxy](../proxy.md), change the port in your app, and add a name to your SQL. Then IsoWatch can tell you
+which request lost data.
 
-    Start the proxy next to the database, and change the host and the port in your app. Add a comment with
-    the name of the request to your SQL, so an alert tells you where to look. Then fix the race by
-    changing one query.
-
-## What changes
-
-```mermaid
-flowchart TB
-    R["Rails or Django"]:::pg
-    P["isowatch-proxy<br/>port 6432"]:::iw
-    D[("PostgreSQL 18<br/>port 5432")]:::pg
-    L["Alerts in its log,<br/>numbers on /stats"]:::iw
-    R -->|"host and port<br/>changed"| P --> D
-    P --> L
-    classDef iw fill:#241a33,stroke:#bfa3e6,stroke-width:1.5px,color:#f5f1f8
-    classDef pg fill:#17111f,stroke:#6f6180,color:#f5f1f8
-```
-
-You need PostgreSQL 18 and the `isowatch-proxy` program. See [Install](../install.md#the-proxy).
+You need PostgreSQL 18 and the proxy. [Install it](../install.md#proxy)
 
 ## 1. Start the proxy
 
@@ -34,14 +17,12 @@ isowatch-proxy \
   -http localhost:9187
 ```
 
-- `-tables` takes the names in the database. Django puts the app's name in front: the model `Account` in the
-  app `shop` is the table `shop_account`. In Rails it is `accounts`.
-- `-dsn` is used once, to read the structure of the tables. A password can come from `PGPASSWORD`.
-- `-keys raw` shows real ids in alerts. Without it they are hashed.
+- **`-tables`** needs the name in the database. In Django, the model `Account` in the app `shop` is `shop_account`. In Rails it
+  is `accounts`.
+- **`-keys raw`** shows real ids in alerts. Without it you see a short code.
+- Run your migrations before you start the proxy.
 
-The tables must exist before the proxy starts. Run migrations directly on the database first.
-
-## 2. Change the connection
+## 2. Change the port in your app
 
 === "Django"
 
@@ -70,16 +51,13 @@ The tables must exist before the proxy starts. Run migrations directly on the da
       port: 6432  # was 5432
     ```
 
-Nothing else changes. The proxy sends the password on without reading it. To encrypt the connections, see
-[TLS](../proxy.md#tls).
+## 3. Add a name to your SQL
 
-## 3. Give the requests a name
-
-Without a name, an alert shows the SQL but not which request ran it. The proxy reads the name from a comment in the SQL.
+The name tells you which request ran the SQL.
 
 === "Django"
 
-    Add this middleware. It puts the name of the URL pattern after each statement:
+    Add this middleware. It adds the name of the view as a comment:
 
     ```python title="shop/middleware.py"
     import re
@@ -111,10 +89,9 @@ Without a name, an alert shows the SQL but not which request ran it. The proxy r
     ]
     ```
 
-    Do not remove the `re.sub`. It removes characters that could end the comment early.
+    Keep the `re.sub`. It removes characters that could end the comment too early.
 
-    If you use OpenTelemetry, you do not need this middleware. One option adds the route and the trace
-    id:
+    If you use OpenTelemetry, you do not need the middleware. This option adds the name and the trace id:
 
     ```python
     from opentelemetry.instrumentation.django import DjangoInstrumentor
@@ -124,24 +101,20 @@ Without a name, an alert shows the SQL but not which request ran it. The proxy r
 
 === "Rails"
 
-    Rails 7 and newer can add the comment without extra code:
+    Rails 7 and newer can do it with one setting:
 
     ```ruby title="config/environments/production.rb"
     config.active_record.query_log_tags_enabled = true
     ```
 
-    The default tags contain the controller and the action. The proxy joins them: `accounts#deposit`. It reads
-    both formats that Rails can write, `key='value'` and `key:value`.
+    The name is then the controller and the action, for example `accounts#deposit`.
 
-    When this is on, Rails turns prepared statements off. The
-    [Rails guide](https://guides.rubyonrails.org/configuring.html#config-active-record-query-log-tags-enabled)
-    says so. Measure your app if that matters to you.
+    This setting also [turns prepared statements off](https://guides.rubyonrails.org/configuring.html#config-active-record-query-log-tags-enabled)
+    in Rails. Check the speed of your app if that matters to you.
 
-The proxy does **not** use `application_name` for names. [Names and traces](../proxy.md#names-and-traces) lists every tag it reads.
+## 4. See the bug
 
-## 4. See the race
-
-This is the typical code: read, change, save.
+This code reads the balance, adds 50, and saves it:
 
 === "Django"
 
@@ -172,8 +145,9 @@ Send 200 requests, 20 at a time:
 seq 200 | xargs -P 20 -I{} curl -s -o /dev/null http://localhost:8000/deposit/1
 ```
 
-With the Django app, all 200 answers were `200 OK`. The balance was 900. It should be 10,000. The proxy logged this
-(shortened, one alert of 198):
+In our test with Django, all 200 requests got `200 OK`. The balance should be 10,000. It was 900.
+
+The proxy logged alerts like this one:
 
 ```text
 level=WARN msg="isolation anomaly" kind=lost-update unexpected=false
@@ -183,34 +157,20 @@ level=WARN msg="isolation anomaly" kind=lost-update unexpected=false
   names=deposit,deposit
 ```
 
-And it counted the lost writes:
+It counted 182 lost writes. That is correct: 182 of the 200 deposits were missing.
 
-```bash
-curl -s localhost:9187/stats
-```
+!!! warning "If your code has no transaction"
 
-```text
-{"capture":{"Committed":1005, ... },"lost_writes":182, ... }
-```
+    Without `@transaction.atomic`, the read and the save are separate, and the proxy finds nothing by default.
 
-900 is 18 deposits of 50. So 182 of 200 are lost, and the proxy counted 182.
-
-!!! warning "Code without a transaction needs one more step"
-
-    Without `@transaction.atomic`, the read and the write are two transactions. The race is the same, and
-    the balance was 3,950. But by default each transaction is checked alone, and the proxy reported
-    **nothing**.
-
-    To find these, start the proxy with `-group-by trace` and send a trace id with each request. The option of
-    OpenTelemetry above does it. In our run the balance was then 4,400, with 140 alerts and 112 lost
-    writes, which is again exactly the number of deposits that were missing. In Rails, add a tag called
-    `traceparent` to `config.active_record.query_log_tags`.
+    Start the proxy with `-group-by trace`, and add the trace id to your SQL. In Django, use the OpenTelemetry option
+    above. In Rails, add a tag called `traceparent` to `config.active_record.query_log_tags`.
 
 ## 5. Fix it
 
-=== "Django"
+**Let the database do the adding.** This is the best fix when it fits.
 
-    **Let the database add.** The best fix when it fits:
+=== "Django"
 
     ```python
     from django.db.models import F
@@ -220,7 +180,17 @@ curl -s localhost:9187/stats
         return HttpResponse("ok")
     ```
 
-    **Or lock the row when you read it.** `select_for_update()` must be inside a transaction:
+=== "Rails"
+
+    ```ruby
+    Account.where(id: params[:id]).update_all(["balance = balance + ?", 50])
+    ```
+
+    `update_all` runs no callbacks and no validations, and it does not change `updated_at`.
+
+**Or lock the row when you read it.**
+
+=== "Django"
 
     ```python
     @transaction.atomic
@@ -231,24 +201,7 @@ curl -s localhost:9187/stats
         return HttpResponse("ok")
     ```
 
-    | 200 deposits of 50, 20 at a time | Balance | Alerts |
-    |---|---|---|
-    | read, change, save | <mark>900</mark> | 198 |
-    | `F("balance") + 50` | 10,000 | 0 |
-    | `select_for_update()` | 10,000 | 0 |
-
 === "Rails"
-
-    **Let the database add.** The best fix when it fits:
-
-    ```ruby
-    Account.where(id: params[:id]).update_all(["balance = balance + ?", 50])
-    ```
-
-    `update_all` runs no callbacks and no validations, and does not change `updated_at`.
-
-    **Or lock the row when you read it.** `with_lock` starts a transaction and reads the row again with
-    `FOR UPDATE`:
 
     ```ruby
     account = Account.find(params[:id])
@@ -257,25 +210,14 @@ curl -s localhost:9187/stats
     end
     ```
 
-    Do the calculation **inside** the block. Before it, `account.balance` can be old.
+    Work out the new balance **inside** the block. Before it, `account.balance` can be old.
 
-For bookings and counts you need another fix. See [Fix a race](fix-a-race.md). The SQL there is the same for
-every language.
+With both Django fixes, the balance was 10,000 and there were no alerts.
 
-## What was tested
+[Fix the bug](fix-a-race.md) shows the fixes for counts and bookings. The SQL is the same in every language.
 
-- **Django: the whole page.** Django 6.1.4 with psycopg 3.3.11, on PostgreSQL 18.6, through the proxy. The proxy followed
-  100% of the statements on `shop_account` (1,405 of 1,405). The OpenTelemetry option was tested with
-  `opentelemetry-instrumentation-django` 0.67b2.
-- **Rails: the SQL, not Rails itself.** We sent SQL in the form that Rails writes through the proxy, with both comment formats. The
-  races were found and named `accounts#deposit`, and with `FOR UPDATE` 0 of 200 deposits were lost. The Ruby code follows
-  the Rails documentation, but was not run.
+## What we tested
 
-## Where to go next
-
-<div class="iw-next" markdown>
-[Fix a race <span>Counts, bookings, rules over many rows</span>](fix-a-race.md)
-[The proxy <span>TLS, PgBouncer, what it cannot do</span>](../proxy.md)
-[The collector <span>Several apps, one place for alerts</span>](../collector.md)
-[Metrics and alerts <span>Get a message when it happens</span>](../alerts.md)
-</div>
+- **Django:** everything on this page, with Django 6.1.4, psycopg 3.3.11 and PostgreSQL 18.6.
+- **Rails:** only the SQL that Rails writes, sent through the proxy. The Ruby code follows the Rails documentation, but we did
+  not run it.

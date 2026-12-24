@@ -1,4 +1,4 @@
-/* Interactive parts of the docs. Runs on every page load, also on the in-place
+/* The two deposits on the page "Lost update". Runs on every page load, also on the in-place
    page loads of the theme's instant navigation. */
 
 /* Two deposits on one row of PostgreSQL at READ COMMITTED. This part has no
@@ -179,7 +179,7 @@ if (typeof document !== "undefined") (function () {
         if (!v.ok) li.classList.add("open");
         var lostHere = s.lost && s.lost.replaced === v;
         if (lostHere) li.classList.add("lost");
-        li.appendChild(el("i", "", String(v.x)));
+        li.appendChild(el("i", "", "Version " + v.x + ":"));
         li.appendChild(el("b", "", String(v.balance)));
         li.appendChild(el("span", "", lostHere ? s.lost.by + " never read this one" : !v.by ? "where it starts" : v.ok ? "written by " + v.by : "by " + v.by + ", not committed"));
         stack.appendChild(li);
@@ -201,9 +201,9 @@ if (typeof document !== "undefined") (function () {
         var w = s.A.waits ? "A" : "B";
         say.appendChild(el("span", "", w + " wants the row, but " + IsoRace.other(w) + " has it locked until it commits. Run " + IsoRace.other(w) + "."));
       } else if (!s.order) {
-        say.appendChild(el("span", "", "Two people put money in one account. You decide who goes when."));
+        say.appendChild(el("span", "", "Both add money to the same account. You choose who runs next."));
       } else {
-        say.appendChild(el("span", "", "Keep going, in any order you like."));
+        say.appendChild(el("span", "", "Click A or B again."));
       }
 
       var all = IsoRace.orders(mode), good = all.filter(function (o) { return !IsoRace.replay(mode, o).lost; }).length;
@@ -220,37 +220,8 @@ if (typeof document !== "undefined") (function () {
     reset();
   }
 
-  // A list of steps on the left, the text of the chosen one on the right.
-  function setupWalk(root) {
-    if (root.dataset.ready) return;
-    root.dataset.ready = "1";
-    var tabs = root.querySelectorAll(".iw-names button");
-    var panels = root.querySelectorAll(".iw-part");
-    if (!tabs.length || tabs.length !== panels.length) return;
-    root.classList.add("js");
-
-    function select(i, focus) {
-      tabs.forEach(function (t, j) {
-        t.setAttribute("aria-selected", i === j ? "true" : "false");
-        t.tabIndex = i === j ? 0 : -1;
-      });
-      panels.forEach(function (p, j) { p.hidden = i !== j; });
-      if (focus) tabs[i].focus();
-    }
-    tabs.forEach(function (t, i) {
-      t.addEventListener("click", function () { select(i); });
-      t.addEventListener("keydown", function (e) {
-        var n = tabs.length;
-        if (e.key === "ArrowDown" || e.key === "ArrowRight") { e.preventDefault(); select((i + 1) % n, true); }
-        if (e.key === "ArrowUp" || e.key === "ArrowLeft") { e.preventDefault(); select((i - 1 + n) % n, true); }
-      });
-    });
-    select(0);
-  }
-
   function init() {
     document.querySelectorAll(".iw-play").forEach(setupRace);
-    document.querySelectorAll(".iw-walk").forEach(setupWalk);
   }
 
   if (window.document$ && typeof window.document$.subscribe === "function") window.document$.subscribe(init);
