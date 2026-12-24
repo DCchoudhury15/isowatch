@@ -192,7 +192,7 @@ isowatchtest.Concurrently(t, 20, func(i int) error {
 // the test fails at the end if any deposit was lost
 ```
 
-Only the test database needs PostgreSQL 18. Read more: [Testing with IsoWatch](https://dcchoudhury15.github.io/isowatch/testing/)
+Only the test database needs PostgreSQL 18 or newer. Read more: [Testing with IsoWatch](https://dcchoudhury15.github.io/isowatch/testing/)
 
 ## Any language: the proxy
 
@@ -296,7 +296,7 @@ Checking for isolation anomalies is a well studied research area. IsoWatch does 
 | `collector/` | Config to build and run the collector |
 | `examples/bank/` | The demo service and load generator |
 | `docker/`, `docker-compose.yml` | Run everything in Docker |
-| `.github/workflows/` | Tests on every push, with a real PostgreSQL 18, and the release on version tags |
+| `.github/workflows/` | Tests on every push, with a real PostgreSQL 18 and 19, a weekly check for security problems in the packages used, and the release on version tags |
 | `scripts/` | The check run before a release (see [RELEASING.md](RELEASING.md)) |
 | `docs/`, `mkdocs.yml` | The [documentation site](https://dcchoudhury15.github.io/isowatch/) |
 | `site/` | The project web page |
@@ -308,6 +308,8 @@ make test       # unit tests, no database needed
 make db         # start PostgreSQL 18 in Docker
 make test-db    # everything, including the real database tests
 ```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rest. Found a security problem? Please report it privately, see [SECURITY.md](SECURITY.md).
 
 ## License
 

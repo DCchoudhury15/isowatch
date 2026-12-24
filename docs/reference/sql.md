@@ -115,4 +115,4 @@ With three or more tables, or an outer join, only changes to existing rows are s
 ## Large results
 
 One transaction records at most 10,000 rows. Rows after that are not checked. You can change this with `MaxReads` in Go. `mon.Stats().ReadsCut`
-shows how often it happened.
+shows how often it happened. In the JSON of `/coverage` it is `reads_cut`, under `stats`.

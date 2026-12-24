@@ -58,6 +58,6 @@ This one is shortened. [Read the alert](concepts/anomalies.md) shows a full one.
 ## What you need
 
 You need **PostgreSQL 18 or newer**. Older versions cannot tell IsoWatch which data a write replaced.
-If you only use it in tests, only the test database has to be version 18.
+If you only use it in tests, only the test database has to be this new.
 
 IsoWatch can miss a problem. [What it cannot see](limitations.md) lists when.

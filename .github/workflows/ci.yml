@@ -52,11 +52,16 @@ jobs:
         run: cd examples/bank && go build ./...
 
   postgres:
-    name: Tests with PostgreSQL 18
+    name: Tests with PostgreSQL ${{ matrix.postgres }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every version IsoWatch supports: 18 is the first with old.xmin.
+        postgres: ["18", "19"]
     services:
       postgres:
-        image: postgres:18
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -78,7 +83,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends pgbouncer
           # The tests start their own.
           sudo systemctl disable --now pgbouncer || true
-      - name: All tests, including real PostgreSQL 18 and PgBouncer
+      - name: All tests, including real PostgreSQL and PgBouncer
         run: make test-db TEST_DSN=postgres://postgres:postgres@localhost:5432/postgres
         env:
           ISOWATCH_TEST_PGBOUNCER: /usr/sbin/pgbouncer

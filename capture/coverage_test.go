@@ -267,12 +267,22 @@ func TestCoverageListIsBounded(t *testing.T) {
 func TestCoverageHandler(t *testing.T) {
 	pool := testPool(t)
 	acc := table(t, pool, "id int PRIMARY KEY, balance int NOT NULL")
-	m, err := New(context.Background(), pool, Config{Tables: []string{acc}, Sink: nopSink})
+	m, err := New(context.Background(), pool, Config{Tables: []string{acc}, Sink: nopSink, MaxReads: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	db := m.Wrap(pool)
-	if _, err := db.Exec(context.Background(), "INSERT INTO "+acc+" VALUES (1, 0)"); err != nil {
+	if _, err := db.Exec(context.Background(), "INSERT INTO "+acc+" VALUES (1, 0), (2, 0)"); err != nil {
+		t.Fatal(err)
+	}
+	// Reads two rows, one more than MaxReads.
+	rows, err := db.Query(context.Background(), "SELECT balance FROM "+acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(m.Handler())
@@ -288,6 +298,7 @@ func TestCoverageHandler(t *testing.T) {
 			Committed int64    `json:"committed"`
 			Tracked   int64    `json:"tracked"`
 			Protected []string `json:"protected"`
+			ReadsCut  int64    `json:"reads_cut"`
 		} `json:"stats"`
 	}
 	err = json.NewDecoder(res.Body).Decode(&body)
@@ -298,8 +309,9 @@ func TestCoverageHandler(t *testing.T) {
 	if ct := res.Header.Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type %q", ct)
 	}
-	if body.Coverage.Tracked != 1 || body.Stats.Tracked != 1 || body.Stats.Committed != 1 {
-		t.Errorf("got coverage.tracked %d, stats.tracked %d, stats.committed %d; want 1, 1, 1", body.Coverage.Tracked, body.Stats.Tracked, body.Stats.Committed)
+	if body.Coverage.Tracked != 2 || body.Stats.Tracked != 2 || body.Stats.Committed != 2 || body.Stats.ReadsCut != 1 {
+		t.Errorf("got coverage.tracked %d, stats.tracked %d, stats.committed %d, stats.reads_cut %d; want 2, 2, 2, 1",
+			body.Coverage.Tracked, body.Stats.Tracked, body.Stats.Committed, body.Stats.ReadsCut)
 	}
 	if body.Stats.Protected == nil {
 		t.Error(`stats.protected should be [] not null, so tools can read it as a list`)
@@ -309,7 +321,7 @@ func TestCoverageHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := mustRead(t, res); !strings.HasPrefix(text, "isowatch: tracked 100% of statements on watched tables (1 of 1)") {
+	if text := mustRead(t, res); !strings.HasPrefix(text, "isowatch: tracked 100% of statements on watched tables (2 of 2)") {
 		t.Errorf("text report:\n%s", text)
 	}
 

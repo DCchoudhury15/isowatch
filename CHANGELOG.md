@@ -13,11 +13,42 @@ collector image are released together with the same version. See
 
 ## [Unreleased]
 
+### Security
+
+- The collector and the proxy are built with Go 1.26.12 and current packages
+  (collector 0.167.0). The 0.1.0 collector has 35 known security problems in
+  Go and in packages it uses, and the 0.1.0 proxy has 9. Version 0.1.1 has
+  none. The library requires newer `golang.org/x/net` and `golang.org/x/text`
+  too.
+- A new workflow looks for known problems every Monday, in the library, the
+  processor, the collector and the proxy. `make vuln` runs the same check.
+- [SECURITY.md](SECURITY.md) says how to report a security problem.
+
 ### Added
 
 - A [documentation site](https://dcchoudhury15.github.io/isowatch/), built from
   `docs/`: a quickstart, the bugs it finds, how to add it to your app, how to
   fix a bug, how to run it in production, and every setting, flag and metric.
+- Metrics `isowatch_last_anomaly_timestamp_seconds` and
+  `isowatch_last_lost_write_timestamp_seconds`: when the last one was found.
+- `/coverage`: the JSON now has `reads_cut`, the number of transactions that
+  read more rows than `MaxReads`, so users of the proxy can see it too.
+- All tests also run with PostgreSQL 19.
+- [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Fixed
+
+- The advice for a count. IsoWatch said to add `FOR UPDATE` to
+  `SELECT count(*) FROM doctors WHERE on_call`, but PostgreSQL refuses that
+  ("FOR UPDATE is not allowed with aggregate functions"). It now gives the
+  statement to run before the query, which locks the rows. The same for
+  `GROUP BY`, `DISTINCT`, window functions, `UNION` and subqueries.
+- When the read and the write ran in two separate transactions, the advice
+  now says to put them into one transaction first. A lock alone cannot help
+  there.
+- The example alert rules in `collector/alerts.yaml` stayed quiet the first
+  time a bug happened, because its counter only appears then, already at 1.
+  They now fire on the first one. The new rules need collector 0.1.1.
 
 ## [0.1.0] - 2026-12-22
 

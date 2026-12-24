@@ -3,7 +3,7 @@
 With the package `isowatchtest`, `go test` fails when two calls of your code lose data. The message shows the
 SQL and the fix.
 
-Only the **test** database has to be PostgreSQL 18. Production can be older.
+Only the **test** database has to be PostgreSQL 18 or newer. Production can be older.
 
 ## 1. Start a test database
 

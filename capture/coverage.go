@@ -309,6 +309,7 @@ type statsJSON struct {
 	Tracked   int64            `json:"tracked"`
 	Untracked int64            `json:"untracked"`
 	Reasons   map[string]int64 `json:"reasons"`
+	ReadsCut  int64            `json:"reads_cut"`
 }
 
 // Handler serves the coverage and the Stats as JSON:
@@ -339,6 +340,7 @@ func (m *Monitor) Handler() http.Handler {
 			Stats: statsJSON{
 				Committed: s.Committed, Retried: s.Retried, Protected: s.Protected,
 				Tracked: s.Tracked, Untracked: s.Untracked, Reasons: s.Reasons,
+				ReadsCut: s.ReadsCut,
 			},
 		}
 		if body.Stats.Protected == nil {

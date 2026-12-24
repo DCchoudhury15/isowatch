@@ -8,7 +8,8 @@ What you install depends on your app:
 | any other language | the [proxy](#proxy) |
 | several servers or services | also the [collector](#collector) |
 
-You need **PostgreSQL 18 or newer**. For [tests](testing.md), only the test database has to be version 18.
+You need **PostgreSQL 18 or newer**. Every change is tested with 18 and 19. For [tests](testing.md), only the test database
+has to be this new.
 
 ## Go library
 
