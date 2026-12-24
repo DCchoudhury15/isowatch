@@ -2,7 +2,7 @@
 #
 # 1. check       scripts/check-release.sh: the processor's go.mod, CHANGELOG.md
 #                and the processor tag are right, before anything is published
-# 2. ci          all checks from ci.yml, including PostgreSQL 18 tests
+# 2. ci          all checks from ci.yml, including tests with PostgreSQL 18 and 19
 # 3. binaries    the collector for linux and darwin, amd64 and arm64
 # 4. image       ghcr.io/dcchoudhury15/isowatch-collector:<version> and :latest
 # 5. proxy-image ghcr.io/dcchoudhury15/isowatch-proxy:<version> and :latest
@@ -21,7 +21,9 @@ permissions:
 env:
   COLLECTOR_IMAGE: ghcr.io/dcchoudhury15/isowatch-collector
   PROXY_IMAGE: ghcr.io/dcchoudhury15/isowatch-proxy
-  BUILDER_VERSION: v0.162.0
+  BUILDER_VERSION: v0.167.0
+  # Some collector parts have a 1.x version for the same release.
+  BUILDER_STABLE_VERSION: v1.73.0
 
 jobs:
   check:
@@ -260,7 +262,7 @@ jobs:
             name: my-collector
             output_path: ./build
           receivers:
-            - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver $BUILDER_VERSION
+            - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver $BUILDER_STABLE_VERSION
           processors:
             - gomod: github.com/DCchoudhury15/isowatch/processor/isowatchprocessor $GITHUB_REF_NAME
             - gomod: go.opentelemetry.io/collector/processor/batchprocessor $BUILDER_VERSION

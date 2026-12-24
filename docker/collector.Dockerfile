@@ -19,7 +19,7 @@
 # The build stage runs on the build machine's own platform and
 # cross-compiles, so a multi-arch build needs no emulation.
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS build
-ARG BUILDER_VERSION=v0.162.0
+ARG BUILDER_VERSION=v0.167.0
 RUN go install go.opentelemetry.io/collector/cmd/builder@${BUILDER_VERSION}
 WORKDIR /src
 COPY . .

@@ -1,0 +1,40 @@
+# Looks for known security problems in Go itself and in the packages this
+# repository uses. It runs when they change, and every Monday, because new
+# problems are found in old versions all the time. When it fails, update what
+# it names (see "Security updates" in CONTRIBUTING.md) and release a patch.
+name: security
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "**/go.mod"
+      - "**/go.sum"
+      - collector/builder-config.yaml
+      - Makefile
+      - .github/workflows/security.yml
+  pull_request:
+    paths:
+      - "**/go.mod"
+      - "**/go.sum"
+      - collector/builder-config.yaml
+      - Makefile
+      - .github/workflows/security.yml
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go, packages, collector and proxy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: "**/go.sum"
+      - run: make vuln

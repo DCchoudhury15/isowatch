@@ -113,6 +113,7 @@ Run these in a clone of the repository.
 | `make test` | runs the tests that need no database |
 | `make test-db` | runs all tests. Run `make db` first |
 | `make test-alerts` | tests the Prometheus rules |
+| `make vuln` | looks for known security problems in Go and in all packages |
 | `make clean` | deletes what was built |
 
 You can change these with variables, for example `make db PG_PORT=5433`:
@@ -122,7 +123,7 @@ You can change these with variables, for example `make db PG_PORT=5433`:
 | `PG_PORT` | `55432` | `db`, `test-db` |
 | `TEST_DSN` | the database from `make db` | `test-db` |
 | `VERSION` | `0.0.0-dev` | `proxy`, `collector` |
-| `BUILDER` | `builder` in your Go `bin` folder | `collector` |
+| `BUILDER` | the right version, with `go run` | `collector` |
 | `PROMETHEUS_IMAGE` | `prom/prometheus:v3.5.0` | `test-alerts` |
 
 ??? note "Variables for the project's own tests"

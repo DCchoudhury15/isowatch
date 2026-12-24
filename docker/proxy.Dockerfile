@@ -29,6 +29,9 @@ RUN host=$(dpkg --print-architecture); \
       esac; \
       apt-get update && apt-get install -y --no-install-recommends $pkgs && rm -rf /var/lib/apt/lists/*; \
     fi
+# Go in this image can be older than the version go.mod asks for. Get that one
+# then.
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download

@@ -12,7 +12,7 @@ A release is two Git tags on the same commit:
 The release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) then:
 
 1. checks that the version, the processor's `go.mod`, `CHANGELOG.md` and the processor tag are right ([scripts/check-release.sh](scripts/check-release.sh)),
-2. runs every CI check, including the PostgreSQL 18 tests,
+2. runs every CI check, including the tests with PostgreSQL 18 and 19,
 3. builds the collector for Linux and macOS, on amd64 and arm64,
 4. pushes the images `ghcr.io/dcchoudhury15/isowatch-collector:X.Y.Z` and `ghcr.io/dcchoudhury15/isowatch-proxy:X.Y.Z` (and `:latest`) for linux/amd64 and linux/arm64,
 5. creates the GitHub release with the archives, `checksums.txt` and the notes from `CHANGELOG.md`,
@@ -22,7 +22,7 @@ Nothing is built or published unless step 1 passes, and nothing is published unl
 
 ## Steps
 
-1. Make sure CI is green on `main`.
+1. Make sure CI is green on `main`, and that `make vuln` finds nothing.
 
 2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` and add a new, empty `## [Unreleased]` above it. Update the links at the bottom:
 
@@ -37,7 +37,7 @@ Nothing is built or published unless step 1 passes, and nothing is published unl
    (cd processor/isowatchprocessor && go mod edit -require=github.com/DCchoudhury15/isowatch@vX.Y.Z)
    ```
 
-   Inside this repository, a `replace` line points the processor at `../..`, so this version is not downloaded here. But Go ignores the `replace` lines of a dependency. A user who adds the processor gets exactly the library version written in `require`, so it has to be the version released with it. For 0.1.0 it is already set.
+   Inside this repository, a `replace` line points the processor at `../..`, so this version is not downloaded here. But Go ignores the `replace` lines of a dependency. A user who adds the processor gets exactly the library version written in `require`, so it has to be the version released with it.
 
 4. Check:
 
