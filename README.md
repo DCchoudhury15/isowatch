@@ -2,7 +2,7 @@
 
 **IsoWatch tells you when concurrent requests silently corrupt your data in PostgreSQL, and exactly which requests did it.**
 
-**[Documentation](https://dcchoudhury15.github.io/isowatch/)** · [Quickstart](https://dcchoudhury15.github.io/isowatch/quickstart/) · [Recipes](https://dcchoudhury15.github.io/isowatch/recipes/) · [Website](https://isowatch.vercel.app)
+**[Documentation](https://dcchoudhury15.github.io/isowatch/)** · [Quickstart](https://dcchoudhury15.github.io/isowatch/quickstart/) · [Fix a bug](https://dcchoudhury15.github.io/isowatch/recipes/fix-a-race/) · [Website](https://isowatch.vercel.app)
 
 ## The problem in one example
 
@@ -271,7 +271,7 @@ All of these were measured against a real PostgreSQL 18. See [Results](https://d
 
 IsoWatch is careful: when it is not sure it can rewrite a query safely, it runs the query unchanged and simply does not track it. That can cause a missed anomaly, but never a false alarm and never a broken query.
 
-Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](https://dcchoudhury15.github.io/isowatch/results/#8-real-apps-unchanged-through-the-proxy)). Counts over a join of two tables are followed too, and so are `GROUP BY` queries, writes inside `WITH` queries, `MERGE`, and two transactions that both insert because neither could see the other's row (a double booking), whether the check is an `INSERT ... WHERE NOT EXISTS`, or a `SELECT`, `count(*)` or `SELECT EXISTS` that finds nothing followed by an `INSERT`. It does not yet follow reads inside `WITH` queries, `GROUP BY` with `LIMIT`, `DISTINCT`, `UNION`, subqueries, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Limitations](https://dcchoudhury15.github.io/isowatch/limitations/)
+Simple aggregates over one table, like `SELECT count(*) FROM doctors WHERE on_call`, are tracked, also inside an `UPDATE` (`SET n = (SELECT count(*) ...)`), and so is a count that missed a row another transaction was inserting at the same time (a phantom, like [the race we found in Gitea](https://dcchoudhury15.github.io/isowatch/results/#8-real-apps-unchanged-through-the-proxy)). Counts over a join of two tables are followed too, and so are `GROUP BY` queries, writes inside `WITH` queries, `MERGE`, and two transactions that both insert because neither could see the other's row (a double booking), whether the check is an `INSERT ... WHERE NOT EXISTS`, or a `SELECT`, `count(*)` or `SELECT EXISTS` that finds nothing followed by an `INSERT`. It does not yet follow reads inside `WITH` queries, `GROUP BY` with `LIMIT`, `DISTINCT`, `UNION`, subqueries, batches or `COPY`. It needs PostgreSQL 18 or newer, and pgx v5 or `database/sql` in Go (or the proxy for other languages). `mon.CoverageReport()` shows which of your own statements this affects. Read the full list: [Which SQL it can follow](https://dcchoudhury15.github.io/isowatch/reference/sql/)
 
 ## Is this new?
 

@@ -16,8 +16,8 @@ collector image are released together with the same version. See
 ### Added
 
 - A [documentation site](https://dcchoudhury15.github.io/isowatch/), built from
-  `docs/`: a quickstart, how each kind of race works with diagrams, recipes for
-  common situations, and a reference for every option, flag and metric.
+  `docs/`: a quickstart, the bugs it finds, how to add it to your app, how to
+  fix a bug, how to run it in production, and every setting, flag and metric.
 
 ## [0.1.0] - 2026-12-22
 

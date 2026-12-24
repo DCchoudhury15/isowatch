@@ -50,7 +50,7 @@ To see that the race is Gitea's own and not the proxy's, run it without the prox
 ./listmonk.sh down
 ```
 
-A run on 7 December 2026: every request answered as usual (`maintenance/stats` is not in this version and gives 404), the new list ended with 39 rows, 4 of them unsubscribed, as the requests asked, and IsoWatch tracked 83% of the statements on watched tables (267 of 320). The rest are mostly reads inside `WITH` queries, which IsoWatch leaves alone on purpose (see [Limitations](../../docs/limitations.md#with-queries)).
+A run on 7 December 2026: every request answered as usual (`maintenance/stats` is not in this version and gives 404), the new list ended with 39 rows, 4 of them unsubscribed, as the requests asked, and IsoWatch tracked 83% of the statements on watched tables (267 of 320). The rest are mostly reads inside `WITH` queries, which IsoWatch leaves alone on purpose (see [Which SQL it can follow](../../docs/reference/sql.md#with-queries)).
 
 ## Settings
 
