@@ -349,7 +349,7 @@ You do not write Go code for it. You add one line to the config of the collector
 
 ```yaml title="builder-config.yaml"
 processors:
-  - gomod: github.com/DCchoudhury15/isowatch/processor/isowatchprocessor v0.1.0
+  - gomod: github.com/DCchoudhury15/isowatch/processor/isowatchprocessor v0.1.1
 ```
 
 | Name | What it does |

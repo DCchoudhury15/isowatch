@@ -8,7 +8,7 @@ toolchain go1.26.12
 replace github.com/DCchoudhury15/isowatch => ../..
 
 require (
-	github.com/DCchoudhury15/isowatch v0.1.0
+	github.com/DCchoudhury15/isowatch v0.1.1
 	github.com/jackc/pgx/v5 v5.11.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.47.0

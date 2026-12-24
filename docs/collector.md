@@ -51,7 +51,7 @@ This small config writes each alert to the log. [collector/config.yaml](../colle
     ```bash
     docker run --rm -p 4318:4318 \
       -v "$PWD/config.yaml:/etc/isowatch/config.yaml:ro" \
-      ghcr.io/dcchoudhury15/isowatch-collector:0.1.0
+      ghcr.io/dcchoudhury15/isowatch-collector:0.1.1
     ```
 
 === "Without Docker"

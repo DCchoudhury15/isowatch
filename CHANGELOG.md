@@ -13,6 +13,8 @@ collector image are released together with the same version. See
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
 ### Security
 
 - The collector and the proxy are built with Go 1.26.12 and current packages
@@ -335,5 +337,6 @@ For people who used `main` before this release:
   tracked again, or was lost when it could not be prepared there.
 - Proxy: `Config.SearchPath` is gone. The Monitor knows its own path.
 
-[Unreleased]: https://github.com/DCchoudhury15/isowatch/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/DCchoudhury15/isowatch/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/DCchoudhury15/isowatch/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/DCchoudhury15/isowatch/releases/tag/v0.1.0

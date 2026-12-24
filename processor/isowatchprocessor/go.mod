@@ -11,7 +11,7 @@ toolchain go1.26.12
 replace github.com/DCchoudhury15/isowatch => ../..
 
 require (
-	github.com/DCchoudhury15/isowatch v0.1.0
+	github.com/DCchoudhury15/isowatch v0.1.1
 	github.com/jackc/pgx/v5 v5.11.0
 	go.opentelemetry.io/collector/component v1.73.0
 	go.opentelemetry.io/collector/component/componenttest v0.167.0

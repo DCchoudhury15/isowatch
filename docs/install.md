@@ -81,7 +81,7 @@ The collector checks the records of all your apps in one place. Run **one** copy
     ```bash
     docker run --rm -p 4318:4318 -p 8888:8888 -p 13133:13133 \
       -v "$PWD/config.yaml:/etc/isowatch/config.yaml:ro" \
-      ghcr.io/dcchoudhury15/isowatch-collector:0.1.0
+      ghcr.io/dcchoudhury15/isowatch-collector:0.1.1
     ```
 
 === "Download"
@@ -89,7 +89,7 @@ The collector checks the records of all your apps in one place. Run **one** copy
     There is a [release](https://github.com/DCchoudhury15/isowatch/releases) for Linux and macOS (amd64 and arm64).
 
     ```bash
-    v=0.1.0
+    v=0.1.1
     base=https://github.com/DCchoudhury15/isowatch/releases/download/v$v
     curl -LO "$base/isowatch-collector_${v}_linux_amd64.tar.gz"
     curl -LO "$base/checksums.txt"
@@ -113,7 +113,7 @@ The collector checks the records of all your apps in one place. Run **one** copy
         spec:
           containers:
             - name: isowatch-collector
-              image: ghcr.io/dcchoudhury15/isowatch-collector:0.1.0
+              image: ghcr.io/dcchoudhury15/isowatch-collector:0.1.1
               ports:
                 - containerPort: 4318
                 - containerPort: 8888
@@ -145,10 +145,10 @@ The collector checks the records of all your apps in one place. Run **one** copy
 
     ```yaml title="builder-config.yaml"
     processors:
-      - gomod: github.com/DCchoudhury15/isowatch/processor/isowatchprocessor v0.1.0
+      - gomod: github.com/DCchoudhury15/isowatch/processor/isowatchprocessor v0.1.1
     ```
 
-    It is tested with collector components v0.162.0. Put `isowatch` first in your traces pipeline.
+    It is tested with collector components v0.167.0. Put `isowatch` first in your traces pipeline.
 
 The ports:
 
@@ -193,7 +193,7 @@ Next: [The collector](collector.md).
 
 ## Versions
 
-- Use a fixed version such as `0.1.0` in production, not `latest`.
+- Use a fixed version such as `0.1.1` in production, not `latest`.
 - The library, the proxy and the collector of one release have the same version number. See the
   [changelog](changelog.md).
 - The images run on amd64 and arm64. They do not run as root, and they have no shell.
