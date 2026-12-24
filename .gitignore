@@ -6,3 +6,4 @@ collector/.builder.yaml
 examples/bank/bank
 dist/
 .vercel
+__pycache__/

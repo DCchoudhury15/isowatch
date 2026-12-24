@@ -1,0 +1,156 @@
+# Documentation site for IsoWatch.
+#
+#   pip install -r docs/requirements.txt
+#   mkdocs serve                  # http://127.0.0.1:8000
+#   mkdocs build --strict         # what CI runs
+
+site_name: IsoWatch
+site_description: >-
+  Find lost updates, write skew and double bookings in live PostgreSQL
+  traffic, and the requests that caused them.
+site_url: https://dcchoudhury15.github.io/isowatch/
+repo_url: https://github.com/DCchoudhury15/isowatch
+repo_name: DCchoudhury15/isowatch
+edit_uri: edit/main/docs/
+copyright: Apache-2.0
+
+docs_dir: docs
+# Not the default "site": that folder is the landing page.
+site_dir: build/docs-site
+# Parts of the build itself, not pages.
+exclude_docs: |
+  _hooks/
+  _includes/
+  requirements.txt
+
+hooks:
+  - docs/_hooks/repo_links.py
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/favicon.svg
+  font:
+    text: Albert Sans
+    code: Fragment Mono
+  palette:
+    # Dark first: it is the default for every visitor.
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.path
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - navigation.instant
+    - navigation.instant.progress
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - content.tooltips
+    - content.tabs.link
+    - toc.follow
+  icon:
+    repo: fontawesome/brands/github
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/isowatch.js
+
+plugins:
+  - search
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+      # Hover help for short terms (xmin, OTLP, ...) on every page.
+      auto_append: ["docs/_includes/terms.md"]
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - Concepts:
+      - how-it-works.md
+      - Row versions: concepts/row-versions.md
+      - Lost updates: concepts/lost-update.md
+      - Write skew: concepts/write-skew.md
+      - Counts and double bookings: concepts/phantoms.md
+      - What an alert says: concepts/anomalies.md
+      - Protection: concepts/protection.md
+  - Guides:
+      - Add it to your app:
+          - Install: install.md
+          - Go apps: adopting.md
+          - Any language, the proxy: proxy.md
+          - Tests and CI: testing.md
+      - Run it:
+          - In production: production.md
+          - The collector: collector.md
+          - Metrics and alerts: alerts.md
+  - Recipes:
+      - recipes/index.md
+      - Fix a race you were alerted about: recipes/fix-a-race.md
+      - Watch first, then protect: recipes/watch-then-protect.md
+      - Add it to a GORM or sqlx app: recipes/gorm-sqlx.md
+      - Watch a Rails or Django app: recipes/rails-django.md
+      - Fail a pull request that adds a race: recipes/ci.md
+  - Reference:
+      - Limitations: limitations.md
+      - Glossary: reference/glossary.md
+      - Configuration: reference/configuration.md
+      - Command line: reference/cli.md
+      - Spans and metrics: reference/spans-and-metrics.md
+      - Go packages: reference/go-packages.md
+  - Project:
+      - Results: results.md
+      - Background:
+          - Is this a real problem?: market-validation.md
+          - How people fix it today: solutions-landscape.md
+          - Prior art: prior-art.md
+      - Releases:
+          - Changelog: changelog.md
+          - Releasing: releasing.md
