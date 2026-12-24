@@ -373,19 +373,20 @@ func (c *Checker) step(ni int32, k vid, action string) Step {
 	return st
 }
 
-// staleReads returns the SQL of the reads that saw a version someone else
-// was replacing: the read side of each rw edge. These are the statements
-// that usually need a lock. Steps come in pairs, two per edge.
-func staleReads(a Anomaly) []string {
-	var out []string
+// staleReads returns the reads that saw a version someone else was
+// replacing: the read side of each rw edge, one per SQL statement. These
+// are the statements that usually need a lock. Steps come in pairs, two per
+// edge.
+func staleReads(a Anomaly) []Step {
+	var out []Step
 	seen := map[string]bool{}
 	for i, e := range a.Edges {
 		if (e.Kind != RW && e.Kind != PRW) || 2*i >= len(a.Steps) {
 			continue
 		}
-		if sql := a.Steps[2*i].SQL; sql != "" && !seen[sql] {
-			seen[sql] = true
-			out = append(out, sql)
+		if st := a.Steps[2*i]; st.SQL != "" && !seen[st.SQL] {
+			seen[st.SQL] = true
+			out = append(out, st)
 		}
 	}
 	return out
@@ -401,6 +402,18 @@ func quoteList(xs []string) string {
 
 // fixFor suggests a fix in plain English.
 func fixFor(a Anomaly, h hint) string {
+	if a.Kind == G0 || a.Kind == G1c {
+		return "PostgreSQL should never allow this. Check for writes IsoWatch could not see (untracked statements or other apps writing the same rows). If there are none, it may be a database bug."
+	}
+	fix := oneTxnFix(a, h)
+	if splitRead(a) {
+		fix = "The read and the write ran in two separate transactions, where no lock and no isolation level can help. Put both into one transaction first. " + fix
+	}
+	return fix
+}
+
+// oneTxnFix suggests a fix for transactions that both read and wrote.
+func oneTxnFix(a Anomaly, h hint) string {
 	if a.Phantom {
 		return phantomFix(a, h)
 	}
@@ -416,20 +429,14 @@ func fixFor(a Anomaly, h hint) string {
 			"Or keep the stored value with a relative update (for example SET n = n + 1) instead of computing it again. Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001.",
 			quoteList([]string{h.lockSQL}), x.Table, x.Key, x.Table, x.Key, x.Table)
 	}
-	reads := staleReads(a)
-	lock := "Lock the rows when you read them (SELECT ... FOR UPDATE)"
-	if len(reads) > 0 {
-		lock = "Lock the rows when you read them: add FOR UPDATE to " + quoteList(reads)
-	}
+	lock := lockAdvice(a)
 	switch a.Kind {
 	case LostUpdate:
 		return lock + ". Or write it as one relative update (for example SET balance = balance + $1) instead of reading and then writing. Or run these transactions at REPEATABLE READ or SERIALIZABLE and retry when PostgreSQL returns error 40001."
 	case WriteSkew:
 		return "Each transaction made its decision from rows the other one was changing. " + lock + ". Or enforce the rule with a database constraint. Or run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001."
-	case GSingle, G2Item:
+	default: // GSingle, G2Item
 		return "Run these transactions at SERIALIZABLE and retry when PostgreSQL returns error 40001. Or: " + strings.ToLower(lock[:1]) + lock[1:] + "."
-	default:
-		return "PostgreSQL should never allow this. Check for writes IsoWatch could not see (untracked statements or other apps writing the same rows). If there are none, it may be a database bug."
 	}
 }
 
@@ -464,7 +471,10 @@ func phantomFix(a Anomaly, h hint) string {
 		lock = fmt.Sprintf("Lock %s(%s) before the read, at the start of the transaction (SELECT ... FROM %s WHERE ... FOR UPDATE), so every transaction that changes it and its rows in %s runs one at a time.",
 			row.Table, row.Key, row.Table, missedTable(a))
 	}
-	reads := staleReads(a)
+	var reads []string
+	for _, st := range staleReads(a) {
+		reads = append(reads, st.SQL)
+	}
 	what := "A read by condition"
 	if len(reads) > 0 {
 		what = "The read " + quoteList(reads)

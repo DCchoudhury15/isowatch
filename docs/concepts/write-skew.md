@@ -71,8 +71,14 @@ With the lock, Bob's request waits until Alice's is done. Then it sees that Bob 
 
 !!! warning "You cannot lock a count"
 
-    PostgreSQL refuses `SELECT count(*) ... FOR UPDATE`. An alert may still suggest it. Read the
-    rows instead (`SELECT id ... FOR UPDATE`) and count them in your code.
+    PostgreSQL refuses `SELECT count(*) ... FOR UPDATE`. Lock the rows first, in the same transaction, and then
+    count them. The alert shows the statement:
+
+    ```text
+    fix: ... Lock the rows before "SELECT count(*) FROM doctors WHERE shift = $1 AND on_call" reads them:
+    run "SELECT 1 FROM doctors WHERE shift = $1 AND on_call FOR UPDATE" first, in the same transaction
+    (PostgreSQL does not accept FOR UPDATE in a query with count). ...
+    ```
 
 If a **new** row can break the rule, a lock does not help, because there is no row to lock yet. That is a
 [double booking](phantoms.md#double-booking).

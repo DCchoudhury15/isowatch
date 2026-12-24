@@ -97,7 +97,8 @@ Add `FOR UPDATE` to the `SELECT`. Use this when your code needs the value first.
 - The read and the save must be in the same transaction.
 - If you lock several rows, always lock them in the same order, for example with `ORDER BY id FOR UPDATE`. Otherwise two
   requests can block each other (a deadlock).
-- It does not work with `count(*)`. Use [fix 4](#4-lock-the-parent-row-first).
+- PostgreSQL refuses it on a `count(*)`. Lock the rows in a statement of their own first (`SELECT 1 FROM ... WHERE ... FOR UPDATE`),
+  then count. If **new** rows can change the count, use [fix 4](#4-lock-the-parent-row-first).
 
 **Result:** of 1,600 items, only 100 or 101 were kept before. After the fix, all 1,600. Requests for the same row now wait for
 each other: 1.4 seconds in total instead of 0.65.

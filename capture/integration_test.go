@@ -386,6 +386,98 @@ func TestDetectsWriteSkewThroughCount(t *testing.T) {
 	}
 }
 
+// PostgreSQL refuses SELECT count(*) ... FOR UPDATE, so the alert says which
+// rows to lock first. Doing exactly that must stop the race.
+func TestAdviceForACountStopsTheRace(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	docs := table(t, pool, "id text PRIMARY KEY, shift int, on_call bool")
+	pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES ('alice', 1, true), ('bob', 1, true), ('carol', 2, true)", docs))
+	m, col := monitor(t, pool, docs)
+	begin := func() *Tx {
+		tx, err := m.Begin(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	// leave takes who off call if somebody else on the shift stays. lock
+	// runs first, when it is not empty.
+	leave := func(tx *Tx, who, lock string) error {
+		if lock != "" {
+			if _, err := tx.Exec(ctx, lock, 1); err != nil {
+				return err
+			}
+		}
+		var n int
+		if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %s WHERE shift = $1 AND on_call", docs), 1).Scan(&n); err != nil {
+			return err
+		}
+		if n > 1 {
+			_, err := tx.Exec(ctx, fmt.Sprintf("UPDATE %s SET on_call = false WHERE id = $1", docs), who)
+			return err
+		}
+		return nil
+	}
+	onCall := func() (n int) {
+		if err := pool.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %s WHERE shift = 1 AND on_call", docs)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// The bug: both leave.
+	a, b := begin(), begin()
+	for _, err := range []error{leave(a, "alice", ""), leave(b, "bob", ""), a.Commit(ctx), b.Commit(ctx)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := col.all()
+	if len(got) != 1 || got[0].Kind != checker.WriteSkew || onCall() != 0 {
+		t.Fatalf("want 1 write skew and nobody on call, got %d on call and %+v", onCall(), got)
+	}
+	_, rest, _ := strings.Cut(got[0].Fix, `: run "`)
+	lock, _, ok := strings.Cut(rest, `" first, in the same transaction`)
+	if want := fmt.Sprintf("SELECT 1 FROM %s WHERE shift = $1 AND on_call FOR UPDATE", docs); !ok || lock != want {
+		t.Fatalf("the fix should say to run %q first: %s", want, got[0].Fix)
+	}
+
+	// The same two transactions, with the statement from the alert.
+	if _, err := pool.Exec(ctx, fmt.Sprintf("UPDATE %s SET on_call = true", docs)); err != nil {
+		t.Fatal(err)
+	}
+	a, b = begin(), begin()
+	if err := leave(a, "alice", lock); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		if err := leave(b, "bob", lock); err != nil {
+			done <- err
+			return
+		}
+		done <- b.Commit(ctx)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("B must wait for A, but it finished (%v)", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := a.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := onCall(); n != 1 {
+		t.Fatalf("%d on call after the fix, want 1", n)
+	}
+	if got := col.all(); len(got) != 1 {
+		t.Fatalf("no new anomaly expected after the fix, got %+v", got[1:])
+	}
+}
+
 // Counting rows and then touching only rows nobody else changed is not an
 // anomaly, and the aggregate tracking must stay quiet about it.
 func TestCountWithoutConflictStaysQuiet(t *testing.T) {
