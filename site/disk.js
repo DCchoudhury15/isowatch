@@ -97,15 +97,32 @@ vec3 written(float lit) {
   return c;
 }`;
 
+// The light of a small scene for all others: what PMREMGenerator.fromScene does, but in steps, because all at once it holds up the page.
+async function lightOf(R, e, blur) {
+  const p = new T.PMREMGenerator(R), rest = () => new Promise(r => setTimeout(r)); p._setSize(256); const t = p._allocateTargets(); t.depthBuffer = true;
+  await prepare(R, e, new T.PerspectiveCamera(), t); await quiet(R); p._sceneToCubeUV(e, .1, 100, t); await rest(); p._blur(t, 0, 0, blur); await rest(); p._applyPMREM(t); p._cleanup(t); p.dispose(); return t.texture;
+}
+// The graphics chip gets the programs for all surfaces of a scene ready, one kind after the other, and the page is free in between.
+async function prepare(R, scene, cam, to, part = scene) {
+  const all = [], seen = new Set(), list = []; let t = performance.now();
+  part.traverse(o => { if (!o.material) return; const k = [[o.material].flat().map(m => m.uuid), o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, Object.keys(o.geometry.attributes)].join(); if (!seen.has(k)) { seen.add(k); list.push(o); } });
+  for (const o of list) { R.setRenderTarget(to); all.push(R.compileAsync(o, cam, scene)); R.setRenderTarget(null); if (performance.now() - t > 8) { await new Promise(r => setTimeout(r)); t = performance.now(); } }
+  return Promise.all(all);
+}
+// Waits until the graphics chip has done all it was asked for so far. The page is free meanwhile; a direct question would make it stand still.
+async function quiet(R) {
+  const g = R.getContext(); if (!g.fenceSync) return; const s = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0); g.flush();
+  for (let i = 0; i < 120 && !g.isContextLost() && g.getSyncParameter(s, g.SYNC_STATUS) !== g.SIGNALED; i++) await new Promise(r => setTimeout(r, 8)); g.deleteSync(s);
+}
 const rest = () => new Promise(r => setTimeout(r));   // it is built in small steps, so the page can be read and scrolled meanwhile
 export async function makeDisk(canvas, opt = {}) {
   const R = new T.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
   R.debug.checkShaderErrors = false; R.toneMapping = T.NeutralToneMapping; R.toneMappingExposure = 1;
-  const S = new T.Scene(), cam = new T.PerspectiveCamera(24, 1, .1, 80); cam.up.set(0, 0, 1);
+  await rest(); const S = new T.Scene(), cam = new T.PerspectiveCamera(24, 1, .1, 80); cam.up.set(0, 0, 1);
   const dev = new T.Group(); S.add(dev);
 
   // Studio: a dark room with soft panels. The disk and the arms each get their own.
-  const studio = (low, top, panels, blur) => {
+  const studio = async (low, top, panels, blur) => {
     const e = new T.Scene();
     e.add(new T.Mesh(new T.SphereGeometry(30, 48, 24), new T.ShaderMaterial({
       side: T.BackSide, uniforms: { a: { value: V(...low) }, b: { value: V(...top) } },
@@ -113,11 +130,11 @@ export async function makeDisk(canvas, opt = {}) {
       fragmentShader: 'uniform vec3 a, b; varying vec3 p; void main() { gl_FragColor = vec4(mix(a, b, smoothstep(.1, 1., p.z * .5 + .5)), 1.); }',
     })));
     for (const [w, h, x, y, z, c, i] of panels) { const o = new T.Mesh(new T.PlaneGeometry(w, h), new T.MeshBasicMaterial({ color: new T.Color(c).multiplyScalar(i), side: T.DoubleSide })); o.position.set(x, y, z); o.up.set(0, 0, 1); o.lookAt(0, 0, 0); e.add(o); }
-    const p = new T.PMREMGenerator(R), t = p.fromScene(e, blur).texture; p.dispose(); return t;
+    return lightOf(R, e, blur);
   };
-  const room = studio([.006, .004, .010], [.075, .055, .105], [[14, 3, -5, 11, 9, '#d9c8f2', .42], [3, 9, -12, 0, 4, '#c9b2ee', .5]], .04);
+  const room = await studio([.006, .004, .010], [.075, .055, .105], [[14, 3, -5, 11, 9, '#d9c8f2', .42], [3, 9, -12, 0, 4, '#c9b2ee', .5]], .04);
   await rest();
-  S.environment = studio([.02, .016, .028], [.50, .47, .56], [[7, 3, -5, 8, 7, '#ffffff', 2.6], [3, 5, 9, 3, 4, '#d8c6ff', 1.7], [9, 1.6, 2, -11, 1.6, '#fff4ea', 2.4], [2, 7, -10, -2, 3, '#eadcff', 1.6]], .04);
+  S.environment = await studio([.02, .016, .028], [.50, .47, .56], [[7, 3, -5, 8, 7, '#ffffff', 2.6], [3, 5, 9, 3, 4, '#d8c6ff', 1.7], [9, 1.6, 2, -11, 1.6, '#fff4ea', 2.4], [2, 7, -10, -2, 3, '#eadcff', 1.6]], .04);
   const sweepU = { uL: { value: [V(0, 0, 1), V(0, 0, 1), V(0, 0, 1)] }, uLc: { value: [new T.Vector4(.92, .84, 1.02, 90), new T.Vector4(.34, .24, .50, 34), new T.Vector4(.42, .37, .44, 130)] } }, lamps = [V(-.62, .62, .55), V(.75, .35, .5), V(.35, -.8, .55)];
   S.environmentIntensity = 1;
 
@@ -240,8 +257,9 @@ export async function makeDisk(canvas, opt = {}) {
     point(a, r, i = 0) { return dev.localToWorld(V(Math.cos(a) * r, Math.sin(a) * r, plat[i].position.z + TOP)); },
     // the graphics chip gets its programs ready in the background, and the page can be read and scrolled meanwhile
     async warm() {
-      cam.updateMatrixWorld(); R.setRenderTarget(rt); const a = R.compileAsync(mirrored, cam, S); R.setRenderTarget(null); await Promise.race([Promise.all([a, R.compileAsync(S, cam)]), new Promise(r => setTimeout(r, 4000))]);
+      cam.updateMatrixWorld(); await Promise.race([prepare(R, S, cam, rt, mirrored).then(() => prepare(R, S, cam, null)), new Promise(r => setTimeout(r, 4000))]); await quiet(R);
       for (const p of [...R.info.programs]) { p.getUniforms(); p.getAttributes(); await rest(); }   // asked here one by one, so that the first picture is quick
+      await quiet(R);
     },
     render() {
       for (const s of spin) s.rotation.z = -st.turn; uTurn.value = -st.turn;

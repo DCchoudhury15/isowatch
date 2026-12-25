@@ -162,7 +162,12 @@ footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; 
   #results, #install { background: var(--bg) } #results { padding-top: 60px } #results h2, #install h2 { font-size: 30px } #install > p:not(.works) { margin-top: 10px } .group, .inst { grid-template-columns: minmax(0, 1fr); gap: 14px } .group { padding: 22px 0 28px } .group li { font-size: 15px } .group li b { max-width: 48% } .tabs { flex-direction: row; flex-wrap: wrap; gap: 2px 18px } .tabs button { font-size: 18px } .code { padding: 60px 18px 22px; min-height: 0 } .code pre { font-size: 13px; padding: 0 }
   #end { padding-top: 18vh } footer { flex-direction: column; gap: 2px; align-items: center }
 }
+.first main > section:not(:first-of-type), .first footer { content-visibility: hidden; contain-intrinsic-size: auto 100vh }
 </style>
+<script>
+// The first screen is laid out first, the rest of the page right after it. Not for a visit that starts further down: that needs the whole page.
+if (!location.hash && performance.getEntriesByType('navigation')[0]?.type === 'navigate') { document.documentElement.classList.add('first'); requestAnimationFrame(() => setTimeout(() => document.documentElement.classList.remove('first'))); }
+</script>
 </head>
 <body>
 <div id="room"></div>
@@ -209,7 +214,7 @@ footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; 
 <section id="safe" data-view="off">
   <h2>Only one of these is safe.</h2>
   <p>The same two deposits at the same moment, written in four ways. Which one ends at 180? Press it.</p>
-  <ul class="ways" id="ways" aria-live="polite"></ul>
+  <ul class="ways" id="ways" aria-live="polite"><li><button><span><b>Read it, then write it</b><code>SELECT balance ...; UPDATE accounts SET balance = 150;</code></span><span class="why"></span><i>?</i></button></li><li><button><span><b>The same, in a transaction</b><code>BEGIN; SELECT ...; UPDATE ... SET balance = 150; COMMIT;</code></span><span class="why"></span><i>?</i></button></li><li><button><span><b>Add it in the UPDATE</b><code>UPDATE accounts SET balance = balance + 50;</code></span><span class="why"></span><i>?</i></button></li><li><button><span><b>Let the ORM save it</b><code>account.balance += 50; account.save();</code></span><span class="why"></span><i>?</i></button></li></ul>
   <p class="ask">Now think of your own code. Which one is it?</p>
 </section>
 
@@ -232,9 +237,9 @@ footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; 
       <div><dt>What happened</dt><dd><b>Lost update on accounts(1).</b> A request wrote this row from an old read and replaced 1 newer version it never saw.</dd></div>
       <div><dt>Who did it</dt><dd><b>B</b> deposit, trace 3eed3a5c: read version 760, then replaced 761.<br><b>A</b> deposit, trace 77c63e5e: wrote 761. Its 50 is gone.</dd></div>
       <div><dt>The SQL</dt><dd><code>SELECT balance FROM accounts WHERE id = $1</code><code>UPDATE accounts SET balance = $1 WHERE id = $2</code></dd></div>
-      <div><dt>How to fix it</dt><dd><div class="fixes" id="fixes"></div><code id="fix">Pick one and get the 50 back.</code></dd></div>
+      <div><dt>How to fix it</dt><dd><div class="fixes" id="fixes"><button>Lock the read</button><button>Relative update</button><button>SERIALIZABLE</button><button>Let IsoWatch do it</button></div><code id="fix">Pick one and get the 50 back.</code></dd></div>
     </dl>
-    <div class="small" id="again"><div class="tl"></div><div class="row" aria-live="polite"><div><span class="num"></span><span class="want"></span></div><p></p></div></div>
+    <div class="small" id="again"><div class="tl"><div class="lane" style="--c:var(--a)"><div class="who"><b class="key">A</b><span>POST /deposit <em>+50</em></span></div><div class="rail" data-n="a"><div class="bar run" style="left: 0%; width: 45.2381%;"><u><i style="left:36.84210526315789%;right:0%"></i></u><span><em>reads </em><b>100</b></span><span><em>writes </em><b>150</b></span></div></div></div><div class="lane" style="--c:var(--b)"><div class="who"><b class="key">B</b><span>POST /deposit <em>+30</em></span></div><div class="rail" data-n="b"><div class="bar run" style="left: 16.6667%; width: 45.2381%;"><u><i style="left:0%;right:36.8421052631579%"></i></u><span><em>reads </em><b>100</b></span><span><em>writes </em><b>130</b></span></div></div></div><div class="axis"><i style="left:0%"></i><span style="left:0%">0 ms</span><i style="left:23.809523809523807%"></i><span style="left:23.809523809523807%">10</span><i style="left:47.61904761904761%"></i><span style="left:47.61904761904761%">20</span><i style="left:71.42857142857143%"></i><span style="left:71.42857142857143%">30</span><i style="left:95.23809523809523%"></i><span style="left:95.23809523809523%">40</span></div></div><div class="row lost" aria-live="polite"><div><span class="num">130</span><span class="want">should be 180</span></div><p>A's 50 is gone. B had already read 100, so it wrote 130. PostgreSQL said OK.</p></div></div>
   </div>
 </section>
 
@@ -242,14 +247,23 @@ footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; 
   <h2>640 deposits. 582 lost.<br>IsoWatch counted 582.</h2>
   <canvas class="strip" id="strip" role="img" aria-label="640 lines, one for each deposit. 582 of them are red."></canvas>
   <p>Every line is a deposit. Only the 58 white ones survived. We ran this five times on a real PostgreSQL 18, and the count was exact every time.</p>
-  <div class="sheet" id="sheet"></div>
+  <div class="sheet" id="sheet"><div class="group"><h3>Does it miss any?</h3><ul><li><span>Lost deposits, five runs of 640</span><b>counted exactly, all five</b></li><li><span>Rooms booked twice, in four tests</span><b>378 of 381 found</b></li></ul></div><div class="group"><h3>Does it raise false alarms?</h3><ul><li><span>The fixed code, with FOR UPDATE</span><b>0 alerts</b></li><li><span>SERIALIZABLE, where nothing can go wrong</span><b>0 alerts</b></li></ul></div><div class="group"><h3>Does it find bugs in real apps?</h3><ul><li><span>Gitea, 30 comments on one issue at once</span><b>it stored 4, IsoWatch caught it</b></li><li><span>SQL it could follow there, app unchanged</span><b>98%</b></li></ul></div><div class="group"><h3>Will it slow my app down?</h3><ul><li><span>Extra time per transaction, Go library</span><b>20 to 55 microseconds</b></li><li><span>Transactions one core can check</span><b>500,000 per second</b></li></ul></div><div class="group"><h3>What can it not do?</h3><ul><li><span>Stop the very first one</span><b>it has to see it once</b></li><li><span>Run on PostgreSQL 17 or older</span><b>it needs 18</b></li><li><span>See every race on new rows</span><b>some are missed</b></li></ul></div></div>
   <a class="more" href="https://dcchoudhury15.github.io/isowatch/results/">How these were measured, and how to repeat them</a>
 </section>
 
 <section id="install" data-view="off">
   <h2>Now check your own app.</h2>
   <p>In Go, wrap your pool. In any other language, change one address.</p>
-  <div class="inst"><div class="tabs" id="tabs"></div><div class="code"><button class="copy" id="copy">Copy</button><pre id="code"></pre></div></div>
+  <div class="inst"><div class="tabs" id="tabs"><button class="on">Go app</button><button>go test</button><button>Any language</button><button>Try the demo</button></div><div class="code"><button class="copy" id="copy">Copy</button><pre id="code">go get github.com/DCchoudhury15/isowatch/capture@latest
+
+mon, err := capture.New(ctx, pool, capture.Config{
+    Tables: []string{"accounts", "orders"},
+    Sink:   capture.NewOTelSink(nil),
+})
+db := mon.Wrap(pool) <span class="c">// same Exec, Query and QueryRow as your pool</span>
+
+<span class="c">// database/sql, GORM or sqlx instead of pgx:</span>
+sqlDB := sql.OpenDB(mon.WrapConnector(stdlib.GetConnector(*cfg)))</pre></div></div>
   <p class="works"><b>Needs PostgreSQL 18 or newer.</b> Works with pgx, database/sql, GORM, sqlx, go test, Ruby, Python, Java and Node. Sends to OpenTelemetry, Jaeger, SigNoz, Grafana Tempo, Prometheus and Slack.</p>
 </section>
 
@@ -261,6 +275,15 @@ footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; 
 </section>
 </main>
 
-<script type="module" src="page.js"></script>
+<script type="module">
+// The first screen comes first, with its letters and its picture. Only then the 3D scene starts: building it keeps the page busy.
+const soon = f => new Promise(r => f(() => setTimeout(r))), late = new Promise(r => setTimeout(r, 1500)), pic = new Image();
+pic.src = getComputedStyle(document.querySelector('#still')).backgroundImage.slice(5, -2);
+await soon(requestAnimationFrame);
+await Promise.race([late, Promise.all([document.fonts.ready, pic.decode().catch(() => {})])]);
+await soon(requestAnimationFrame);
+await import('./three.module.min.js'); await soon(f => f());
+import('./page.js');
+</script>
 </body>
 </html>

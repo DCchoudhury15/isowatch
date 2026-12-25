@@ -78,6 +78,8 @@ for (const rail of $$('#hero .rail')) {
 }
 
 // pick a fix and the same two requests run again
+// (the first state of these lists is in the page already, so that nothing below them moves)
+$('#fixes').textContent = '';
 FIXES.forEach(([name, sql, scene], i) => {
   const b = document.createElement('button'); b.textContent = name; $('#fixes').append(b);
   b.onclick = () => { $$('#fixes button').forEach(o => o.classList.toggle('on', o === b)); $('#fix').textContent = sql; again.set(scene); stage.alert.T = calm ? 99 : -.6; $('#last').textContent = 'You got account 1 back to 180. Your own database is next. IsoWatch is free and open source.'; };
@@ -90,6 +92,7 @@ const WAYS = [
   ['Add it in the UPDATE', 'UPDATE accounts SET balance = balance + 50;', 180, 'PostgreSQL adds to whatever is there when its turn comes.'],
   ['Let the ORM save it', 'account.balance += 50; account.save();', 130, 'It looks like one step, but it reads 100 first and saves 150 later.'],
 ];
+$('#ways').textContent = '';
 for (const [name, sql, end, why] of WAYS) {
   const li = document.createElement('li'); li.innerHTML = `<button><span><b>${name}</b><code>${sql}</code></span><span class="why"></span><i>?</i></button>`; $('#ways').append(li);
   const b = li.firstChild, num = $('i', b), text = $('.why', b);
@@ -323,7 +326,7 @@ make demo-load    # 200 deposits at once through the buggy code
 ];
 const code = $('#code'), copy = $('#copy'), esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 const show = i => { $$('#tabs button').forEach((b, j) => b.classList.toggle('on', i === j)); code.dataset.raw = TABS[i][1]; code.innerHTML = esc(TABS[i][1]).replace(/(^|\s)((?:#|\/\/) .*)$/gm, '$1<span class="c">$2</span>'); };
-TABS.forEach(([name], i) => { const b = document.createElement('button'); b.textContent = name; b.onclick = () => show(i); $('#tabs').append(b); }); show(0);
+$('#tabs').textContent = ''; TABS.forEach(([name], i) => { const b = document.createElement('button'); b.textContent = name; b.onclick = () => show(i); $('#tabs').append(b); }); show(0);
 copy.onclick = async () => { try { await navigator.clipboard.writeText(code.dataset.raw); copy.textContent = 'Copied'; } catch { copy.textContent = 'Press Ctrl C'; getSelection().selectAllChildren(code); } setTimeout(() => { copy.textContent = 'Copy'; }, 1400); };
 
 // on a phone the address bar comes and goes, and that is no new screen size
