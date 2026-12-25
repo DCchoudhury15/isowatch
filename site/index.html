@@ -287,6 +287,8 @@ sqlDB := sql.OpenDB(mon.WrapConnector(stdlib.GetConnector(*cfg)))</pre></div></d
 // The first screen is all in this page: its words, the letters for them (#letters) and a light copy of its picture (#light).
 // Everything else is asked for at once: the 3D scene and the rest of the page, the sharp picture, the whole fonts. Each is shown when it is ready.
 const soon = f => new Promise(r => f(() => setTimeout(r))), wait = ms => new Promise(r => setTimeout(r, ms)), pic = new Image(), html = document.documentElement;
+// The next visit starts from what this one has fetched, see sw.js. This is done when the visit has calmed down.
+addEventListener('load', () => setTimeout(async () => { const sw = navigator.serviceWorker; if (!sw || navigator.connection?.saveData) return; await sw.register('sw.js'); (await sw.ready).active.postMessage([performance.getEntriesByType('resource').map(r => r.name)].flat()); }, 4000));
 const calmly = f => fetch(`fonts/${f}.woff2`, { priority: 'low' }).then(r => r.arrayBuffer()).catch(() => {});   // the browser keeps them for the next line. A <link> would push them in front of the scripts
 const fonts = Promise.all(['albert', 'fragment', 'display', 'text'].map(calmly)).then(() => Promise.all([...document.fonts].map(f => f.load().catch(() => {}))));   // after the scripts: the first screen has its letters already
 pic.onload = async () => { await wait(300); document.querySelector('#light').remove(); };   // the sharp picture lies on top by now
