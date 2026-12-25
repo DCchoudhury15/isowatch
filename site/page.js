@@ -127,12 +127,13 @@ press.onclick = judge;
 addEventListener('keydown', e => { if (e.code !== 'Space' || active !== 'try' || e.repeat || /BUTTON|A/.test(document.activeElement.tagName) && document.activeElement !== press) return; e.preventDefault(); judge(); press.classList.add('down'); setTimeout(() => press.classList.remove('down'), 110); });
 
 /* ---------- the disk and the camera ---------- */
-let D = null;
-const canvas = $('#disk'), wide = () => canvas.clientWidth || innerWidth, high = () => canvas.clientHeight || innerHeight, flat = on => document.documentElement.classList.toggle('flat', on);
+let D = null, ready = false;
+const canvas = $('#disk'), still = $('#still'), flat = on => document.documentElement.classList.toggle('flat', on);
+let room = null; const wide = () => (room ||= [still.clientWidth || innerWidth, still.clientHeight || innerHeight])[0], high = () => (wide(), room[1]);   // read once for each window size
 const sans = "'Albert Sans'";
-const build = () => { try { D = makeDisk(canvas, { sans }); flat(false); } catch { D = null; flat(true); } };   // no WebGL: still pictures instead
-await Promise.race([document.fonts.load(`600 40px ${sans}`), new Promise(r => setTimeout(r, 1200))]); build();
-canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); D = null; flat(true); fresh(); }); canvas.addEventListener('webglcontextrestored', () => { build(); fresh(); });
+const build = async () => { try { D = await makeDisk(canvas, { sans }); flat(false); } catch { D = null; flat(true); } };   // no WebGL: still pictures instead
+await Promise.race([document.fonts.load(`600 40px ${sans}`), new Promise(r => setTimeout(r, 1200))]); await build();
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); D = null; flat(true); fresh(); }); canvas.addEventListener('webglcontextrestored', () => { build().then(fresh); });
 // x = where the disk stands, in half screens from the middle. On wide screens it comes from left or right,
 // the place of that edge of the disk as a part of the screen width, so it keeps clear of the words.
 // most = the largest radius as a part of the width. y, z = the point we look at. az, el, di = where from.
@@ -173,8 +174,19 @@ function fit(v, top, bottom, el, big, left) {
   const px = 2 * TAN * di / h, lift = ((top + bottom + up - down) / 2 - h / 2) * px;
   return { ...v, az: 0, el, di, x: left == null ? 0 : (left + R / w) * 2 - 1, y: lift * s, z: lift * c, px };
 }
-const call = $('#call'); let marks = [], ratio = 1, near;
-const size = () => D && D.size(wide(), high(), Math.min(phone() ? 2 : 1.5, devicePixelRatio || 1) * ratio);
+const call = $('#call'); let marks = [], near;
+// A slow machine draws fewer dots, and gets them back when it has time again. If fewer dots do not help (a busy computer, a screen that saves power), it goes back to all of them and stays there.
+const SHARE = [1, .85, .72, .6], tune = {
+  at: 0, n: 0, sum: 0, good: 0, wait: 8, first: 0, climbed: 0, fixed: false,
+  add(real) {
+    if (tune.fixed) return false; tune.sum += Math.min(.1, real); if (++tune.n < 30) return false; const mean = tune.sum / tune.n, was = tune.at; tune.n = tune.sum = 0; tune.climbed = Math.max(0, tune.climbed - 1);
+    if (mean > .027) { tune.good = 0; if (tune.climbed) { tune.wait = Math.min(200, tune.wait * 3); tune.climbed = 0; } if (!tune.at) tune.first = mean; if (tune.at < SHARE.length - 1) tune.at++; else if (mean > tune.first * .8) { tune.at = 0; tune.fixed = true; } }
+    else if (mean < .019 && tune.at) { if (++tune.good >= tune.wait) { tune.good = 0; tune.at--; tune.climbed = 6; } } else tune.good = 0;
+    return tune.at !== was;
+  },
+};
+// Every dot of the screen gets its own, up to two for each unit of length and 2.6 million in all.
+const size = () => D && D.size(wide(), high(), Math.min(2, devicePixelRatio || 1, Math.sqrt(2.6e6 / (wide() * high()))) * SHARE[tune.at]);
 function measure() {
   const vh = innerHeight; marks = parts.filter(e => e.offsetHeight).map(e => { const y = e.offsetTop, h = e.offsetHeight; return { v: e.dataset.view, id: e.id, a: y, b: Math.max(y, y + h - vh) }; });
   place(); size(); if (D && !phone()) rows();
@@ -235,8 +247,8 @@ function step(dt, real) {
   }
   if (!touched && stage.hero.T >= stage.hero.tl.scene.end) hint.classList.remove('off');
   const on = v.id === 'how' ? (v.p > .54 ? 3 : v.p > .24 ? 2 : v.p > 0 || v.how > .9 ? 1 : 0) : 0; vers.forEach((li, i) => { li.classList.toggle('on', i < on); li.classList.toggle('gone', i === 1 && v.p > .72 && on === 3); });
-  if (!D) return;
-  born = calm ? 1 : Math.min(1, born + real / .9); canvas.style.opacity = v.dim * ease(born); if (v.dim < .01) return;
+  if (!D || !ready) return;
+  born = calm ? 1 : Math.min(1, born + real / .5); canvas.style.opacity = v.dim * ease(born); still.style.opacity = born < 1 ? v.dim : 0; if (v.dim < .01) return;
   const toy = active === 'try' && (game.on || game.pairs.length), s = stage[active] || stage.hero, sc = s.tl.scene, end = sc.end + 1.6, want = toy ? game.T : clamp(s.T, 0, end), was = now; now = toy && Math.abs(want - now) < 3 || !toy && s.T < end ? want : now + (want - now) * (1 - Math.exp(-dt * 9)); if (Math.abs(want - now) < .002 || calm) now = want;
   const st = D.st; st.now = now; st.turn += Math.abs(now - was) < 12 ? (now - was) * D.PER : 0; if (!calm) st.turn += dt * .1;
   tilt += (tiltTo - tilt) * (1 - Math.exp(-dt * 4)); st.tilt = tilt + (calm ? 0 : Math.sin(performance.now() / 5200) * .05); st.open = v.open; st.away = v.away;
@@ -250,10 +262,10 @@ function step(dt, real) {
   const show = active === 'hero' && v.id === 'hero' && sc.lost && s.T >= sc.end && !phone() ? clamp(1 - (sy / innerHeight) * 5) : 0; call.style.opacity = show;
   if (show) { const [x, y] = flatPoint(D.point((D.angle(sc.red[0]) + D.angle(sc.red[1])) / 2, D.RAD.a + .09)), h = clamp(y - 64, 44, 190); call.style.transform = `translate(${x.toFixed(1)}px, ${(y + sy).toFixed(1)}px)`; call.children[0].style.height = h + 'px'; call.children[1].style.top = -h + 'px'; const ms = `${sc.red[1] - sc.red[0]} ms`, b = $('b', call); if (b.textContent !== ms) b.textContent = ms; call.classList.toggle('tight', x - near.w < near.right && y + sy - h + near.h > near.top); }
 }
-let last = 0, load = .016;
+let last = 0;
 const frame = n => {
   const real = (n - last) / 1000 || 0; last = n; step(Math.min(.1, real), Math.min(.4, real)); requestAnimationFrame(frame);
-  if (D && n > 4000) { load += (Math.min(.06, real) - load) * .04; if (load > .027 && ratio > .5) { ratio *= .8; load = .016; size(); } }   // a slow machine gets fewer pixels
+  if (D && ready && n > 4000 && tune.add(real)) size();
 };
 addEventListener('pointermove', e => { tiltTo = (e.clientX / innerWidth - .5) * .9 + (e.clientY / innerHeight - .5) * .35; }, { passive: true });
 
@@ -315,6 +327,7 @@ TABS.forEach(([name], i) => { const b = document.createElement('button'); b.text
 copy.onclick = async () => { try { await navigator.clipboard.writeText(code.dataset.raw); copy.textContent = 'Copied'; } catch { copy.textContent = 'Press Ctrl C'; getSelection().selectAllChildren(code); } setTimeout(() => { copy.textContent = 'Copy'; }, 1400); };
 
 // on a phone the address bar comes and goes, and that is no new screen size
-let was = [0, 0]; const fresh = () => { was = [innerWidth, innerHeight]; measure(); if (grown) drawStrip(); };
+let was = [0, 0]; const fresh = () => { room = null; was = [innerWidth, innerHeight]; measure(); if (grown) drawStrip(); };
 addEventListener('resize', () => { if (innerWidth === was[0] && Math.abs(innerHeight - was[1]) < 130 && matchMedia('(hover: none)').matches) return; fresh(); });
 document.fonts.ready.then(fresh); fresh(); requestAnimationFrame(frame);
+if (D) { look(viewAt(scrollY)); D.warm().catch(() => {}).then(() => { ready = true; }); }

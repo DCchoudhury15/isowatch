@@ -97,9 +97,10 @@ vec3 written(float lit) {
   return c;
 }`;
 
-export function makeDisk(canvas, opt = {}) {
+const rest = () => new Promise(r => setTimeout(r));   // it is built in small steps, so the page can be read and scrolled meanwhile
+export async function makeDisk(canvas, opt = {}) {
   const R = new T.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
-  R.toneMapping = T.NeutralToneMapping; R.toneMappingExposure = 1;
+  R.debug.checkShaderErrors = false; R.toneMapping = T.NeutralToneMapping; R.toneMappingExposure = 1;
   const S = new T.Scene(), cam = new T.PerspectiveCamera(24, 1, .1, 80); cam.up.set(0, 0, 1);
   const dev = new T.Group(); S.add(dev);
 
@@ -115,6 +116,7 @@ export function makeDisk(canvas, opt = {}) {
     const p = new T.PMREMGenerator(R), t = p.fromScene(e, blur).texture; p.dispose(); return t;
   };
   const room = studio([.006, .004, .010], [.075, .055, .105], [[14, 3, -5, 11, 9, '#d9c8f2', .42], [3, 9, -12, 0, 4, '#c9b2ee', .5]], .04);
+  await rest();
   S.environment = studio([.02, .016, .028], [.50, .47, .56], [[7, 3, -5, 8, 7, '#ffffff', 2.6], [3, 5, 9, 3, 4, '#d8c6ff', 1.7], [9, 1.6, 2, -11, 1.6, '#fff4ea', 2.4], [2, 7, -10, -2, 3, '#eadcff', 1.6]], .04);
   const sweepU = { uL: { value: [V(0, 0, 1), V(0, 0, 1), V(0, 0, 1)] }, uLc: { value: [new T.Vector4(.92, .84, 1.02, 90), new T.Vector4(.34, .24, .50, 34), new T.Vector4(.42, .37, .44, 130)] } }, lamps = [V(-.62, .62, .55), V(.75, .35, .5), V(.35, -.8, .55)];
   S.environmentIntensity = 1;
@@ -122,6 +124,7 @@ export function makeDisk(canvas, opt = {}) {
   const phys = (color, roughness, more) => new T.MeshPhysicalMaterial({ color, metalness: 1, roughness, ...more });
   const silver = phys('#c6c2cd', .34), satin = phys('#8f8899', .38, { envMap: room, envMapIntensity: 1.6 }), bright = phys('#f4f1f8', .18), black = phys('#1c1822', .45), ceramic = new T.MeshPhysicalMaterial({ color: '#0b0810', roughness: .3, metalness: .2 });
 
+  await rest();
   /* ---------- platters ---------- */
   const R0 = 1.0, R1 = 3.0, H = .07, GAP = .5, Z = [0, -GAP, -GAP * 2];
   const mirror = { uMirror: { value: null }, uRes: { value: new T.Vector2(1, 1) } }, uTurn = { value: 0 };
@@ -153,6 +156,7 @@ export function makeDisk(canvas, opt = {}) {
     sh.fragmentShader = SWEEP + sh.fragmentShader.replace('#include <opaque_fragment>', 'outgoingLight += sweep(normalize(vNormal), normalize(vViewPosition)) * .8;\n#include <opaque_fragment>');
   };
 
+  await rest();
   /* ---------- the hub ---------- */
   const hub = new T.Group(); hub.position.z = TOP; spin[0].add(hub);
   hub.add(new T.Mesh(turn([[.30, .10], [.32, .13], [.86, .13], [.89, .10], [.89, .075], [.90, .06], [1.05, .06], [1.07, .04], [1.07, 0]], [1, 0, 1, 0, 1, 0, 1, 0]), [satin, bright]));
@@ -164,6 +168,7 @@ export function makeDisk(canvas, opt = {}) {
   }
   for (const i of [1, 2]) { const m = phys('#b9adc8', .3, { envMapIntensity: .5 }), c = new T.Mesh(turn([[1.0, H / 2], [1.0, GAP - H / 2 - .02], [1.02, GAP - H / 2], [1.10, GAP - H / 2], [1.12, GAP - H / 2 - .02], [1.12, H / 2]], [0, 1, 0, 1, 0]), [m, bright]); plat[i].add(c); lower[i - 1].mats.push(m); }
 
+  await rest();
   /* ---------- the arms ---------- */
   const D = 3.92, L = 3.27, PIV = (opt.pivot ?? -52) * DEG, pivot = new T.Group(); pivot.position.set(Math.cos(PIV) * D, Math.sin(PIV) * D, 0);
   const reach = r => Math.acos(clamp((D * D + L * L - r * r) / (2 * D * L), -1, 1));            // turn of the arm that puts its head at radius r
@@ -202,6 +207,7 @@ export function makeDisk(canvas, opt = {}) {
     return g;
   }
   const up = new T.Group(); up.position.z = TOP; pivot.add(up); up.add(arm('a', .13, COLORS.a), arm('b', .30, COLORS.b));
+  await rest();
   // the bearing they share, and the arms that belong to the lower platters
   const post = new T.Group(); up.add(post);
   post.add(new T.Mesh(turn([[0, .50], [.10, .50], [.12, .48], [.12, .455], [.27, .455], [.30, .43], [.30, -1.6]], [0, 1, 0, 0, 1, 0]), [silver, bright]));
@@ -227,10 +233,16 @@ export function makeDisk(canvas, opt = {}) {
     rings(i, list) { const { uArc, uCol } = U[i]; for (let k = 0; k < MAX; k++) { const s = list[k], a = uArc.value[k], c = uCol.value[k]; if (!s) { a.w = 0; continue; } const q = new T.Color(s.color); a.set(s.from, s.to, s.r, s.w ?? 1); c.set(q.r, q.g, q.b, s.half ?? .075); } },
     // the angle of a moment, given that st.now is under the heads
     angle(ms) { return HEAD - (st.now - ms) * PER; },
-    size(w, h, dpr) { R.setPixelRatio(dpr); R.setSize(w, h, false); const W = Math.round(w * dpr), HH = Math.round(h * dpr); rt?.dispose(); rt = new T.WebGLRenderTarget(W, HH, { samples: 4, type: T.HalfFloatType }); mirror.uMirror.value = rt.texture; mirror.uRes.value.set(W, HH); cam.aspect = w / h; cam.updateProjectionMatrix(); },
+    // one drawn dot is one dot of the screen, so the browser never has to stretch the picture
+    size(w, h, dpr) { const W = Math.ceil(w * dpr - .01), HH = Math.ceil(h * dpr - .01); if (rt && rt.width === W && rt.height === HH) return; R.setSize(W, HH, false); canvas.style.width = W / dpr + 'px'; canvas.style.height = HH / dpr + 'px'; rt?.dispose(); rt = new T.WebGLRenderTarget(W, HH, { samples: 4, type: T.HalfFloatType }); mirror.uMirror.value = rt.texture; mirror.uRes.value.set(W, HH); cam.aspect = w / h; cam.updateProjectionMatrix(); },
     // the right edge of platter i when the stack is open that far
     edge(i, open) { return dev.localToWorld(V(R1, 0, Z[i] - open * i)); },
     point(a, r, i = 0) { return dev.localToWorld(V(Math.cos(a) * r, Math.sin(a) * r, plat[i].position.z + TOP)); },
+    // the graphics chip gets its programs ready in the background, and the page can be read and scrolled meanwhile
+    async warm() {
+      cam.updateMatrixWorld(); R.setRenderTarget(rt); const a = R.compileAsync(mirrored, cam, S); R.setRenderTarget(null); await Promise.race([Promise.all([a, R.compileAsync(S, cam)]), new Promise(r => setTimeout(r, 4000))]);
+      for (const p of [...R.info.programs]) { p.getUniforms(); p.getAttributes(); await rest(); }   // asked here one by one, so that the first picture is quick
+    },
     render() {
       for (const s of spin) s.rotation.z = -st.turn; uTurn.value = -st.turn;
       pivot.position.copy(home).addScaledVector(out, st.away * 9); mirrored.position.set(pivot.position.x, pivot.position.y, TOP); pivot.visible = mirrored.visible = st.away < .98;

@@ -13,12 +13,13 @@
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke-width='3.4'%3E%3Crect width='32' height='32' rx='8' fill='%23150e1d'/%3E%3Cpath d='M16 5.5a10.5 10.5 0 1 1-10.1 7.6' stroke='%23f3bf73'/%3E%3Cpath d='M10.4 16A5.6 5.6 0 1 0 16 10.4' stroke='%2385cbe8'/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@400..600&family=Fragment+Mono&display=swap" rel="stylesheet">
 <link rel="preload" href="fonts/display.woff2" as="font" type="font/woff2" crossorigin><link rel="preload" href="fonts/text.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/albert.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="still-wide.webp" as="image" type="image/webp" media="(min-aspect-ratio: 1050/1000) and (min-width: 761px)" fetchpriority="high"><link rel="preload" href="still-tall.webp" as="image" type="image/webp" media="(max-width: 760px), (max-aspect-ratio: 1049/1000)" fetchpriority="high">
 <link rel="modulepreload" href="page.js"><link rel="modulepreload" href="disk.js"><link rel="modulepreload" href="three.module.min.js">
 <style>
+@font-face { font-family: 'Albert Sans'; font-weight: 400 600; font-display: swap; src: url(fonts/albert.woff2) format('woff2') }
+@font-face { font-family: 'Fragment Mono'; font-weight: 400; font-display: swap; src: url(fonts/fragment.woff2) format('woff2') }
 /* two cuts of Roboto Flex made for this page (licence: fonts/OFL.txt): 400 for large sizes, 500 with stronger crossbars for 18 to 34 pixels */
 @font-face { font-family: 'IsoWatch Display'; font-weight: 400; font-display: swap; src: url(fonts/display.woff2) format('woff2') }
 @font-face { font-family: 'IsoWatch Display'; font-weight: 500; font-display: swap; src: url(fonts/text.woff2) format('woff2') }
@@ -35,7 +36,10 @@ a { color: inherit }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 4px }
 #room { position: fixed; inset: 0; z-index: -2; background: radial-gradient(58vw 78vh at 74% 34%, #2a1e38 0, #1a1224 44%, #0c0812 84%) }
-#disk { position: fixed; inset: 0; width: 100%; height: 100%; height: 100lvh; z-index: -1; display: block; opacity: 0 }
+#disk { position: fixed; top: 0; left: 0; width: 100%; height: 100%; height: 100lvh; z-index: -1; display: block; opacity: 0 }
+/* a picture of the first view stands here until the disk itself is drawn over it */
+#still { position: fixed; inset: 0; height: 100lvh; z-index: -1; background: url(still-wide.webp) center / cover }
+@media (max-width: 760px), (max-aspect-ratio: 21/20) { #still { background-image: url(still-tall.webp) } }
 
 header { position: absolute; z-index: 5; inset: 0 0 auto; padding: 26px var(--pad); display: flex; align-items: center; gap: 38px }
 .logo { display: flex; align-items: center; gap: 11px; font-size: 1.18em; line-height: 1; color: var(--ink); text-decoration: none }
@@ -132,8 +136,9 @@ code, pre { font: 400 .88em/1.65 var(--mono); color: var(--ink) } .spec code { d
 #end::after { content: ''; position: absolute; z-index: -1; inset: auto 0 0; height: 150px; background: linear-gradient(rgba(12, 8, 18, 0), rgba(12, 8, 18, .92) 78%) }
 #end { height: 100svh; min-height: 560px; display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 14vh } #end p { margin: 18px 0 30px } #end .acts { justify-content: center; flex-wrap: wrap }
 footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; display: flex; justify-content: space-between; gap: 20px; font-size: 14px; color: var(--dim) }
-.flat #disk, .flat #try, .flat #call, .flat .vers i { display: none }
+.flat #disk, .flat #still, .flat #try, .flat #call, .flat .vers i { display: none }
 .flat #hero::before, .flat .pin::before { content: ''; position: absolute; z-index: -1; background: url(disk.webp) no-repeat 0 0 / 100% auto; left: 39vw; width: 66vw; top: 6vh; bottom: 0 }
+.flat #hero { overflow-x: clip }
 .flat .pin::before { background-image: url(stack.webp); left: 6vw; width: min(38vw, 82vh); top: 23vh }
 .flat .vers { position: absolute; left: 57vw; right: var(--pad); top: 36vh } .flat .vers li { position: static; transform: none; padding: 2.6vh 0 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } * { transition: none !important } }
@@ -161,6 +166,7 @@ footer { position: absolute; left: var(--pad); right: var(--pad); bottom: 24px; 
 </head>
 <body>
 <div id="room"></div>
+<div id="still" aria-hidden="true"></div>
 <canvas id="disk" aria-hidden="true"></canvas>
 
 <header>
