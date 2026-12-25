@@ -133,9 +133,8 @@ addEventListener('keydown', e => { if (e.code !== 'Space' || active !== 'try' ||
 let D = null, ready = false;
 const canvas = $('#disk'), still = $('#still'), flat = on => document.documentElement.classList.toggle('flat', on);
 let room = null; const wide = () => (room ||= [still.clientWidth || innerWidth, still.clientHeight || innerHeight])[0], high = () => (wide(), room[1]);   // read once for each window size
-const sans = "'Albert Sans'";
-const build = async () => { try { D = await makeDisk(canvas, { sans }); flat(false); } catch { D = null; flat(true); } };   // no WebGL: still pictures instead
-await Promise.race([document.fonts.load(`600 40px ${sans}`), new Promise(r => setTimeout(r, 1200))]); await build();
+const build = async () => { try { D = await (globalThis.scene || makeDisk(canvas)); flat(false); } catch { D = null; flat(true); } globalThis.scene = null; };   // no WebGL: still pictures instead
+await build();
 canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); D = null; flat(true); fresh(); }); canvas.addEventListener('webglcontextrestored', () => { build().then(fresh); });
 // x = where the disk stands, in half screens from the middle. On wide screens it comes from left or right,
 // the place of that edge of the disk as a part of the screen width, so it keeps clear of the words.
